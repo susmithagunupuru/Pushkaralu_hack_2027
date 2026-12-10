@@ -40,19 +40,48 @@ export interface ParkingArea {
   slots: ParkingSlot[];
 }
 
+export interface RouteStepInfo {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  name: string;
+  location?: [number, number];
+}
+
+export interface RouteGeometry {
+  type: 'LineString';
+  coordinates: [number, number][];
+}
+
 export interface Booking {
   id: string; // e.g. 'GSP-2026-8492'
+  backendId?: string;
   vehicleNumber: string;
   vehicleType: VehicleType;
   passengers: number;
   mobileNumber: string;
   destinationGhat: string;
+  parkingZoneName?: string;
   parkingAreaId: string;
   parkingAreaName: string;
   slotId: string;
   distanceToGhatKm: number;
-  estTravelMin: number;
+  estTravelMin: number | null;
   routeSummary: string;
+  routeAvailable?: boolean;
+  routeDistanceKm?: number | null;
+  routeGeometry?: RouteGeometry | null;
+  routeSteps?: RouteStepInfo[];
+  trafficCongestionLevel?: TrafficLevel;
+  originCoords?: { latitude: number; longitude: number };
+  lotCoords?: { latitude: number; longitude: number };
+  ghatCoords?: { latitude: number; longitude: number };
+  qrSignedToken?: string;
+  qrImageDataUrl?: string | null;
+  qrExpiresAt?: string;
+  qrStatus?: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  allocationScore?: number;
+  isBackendBacked?: boolean;
   shuttleBay: string;
   gateName: string;
   status: BookingStatus;

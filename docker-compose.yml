@@ -1,0 +1,73 @@
+services:
+  postgres:
+    image: postgis/postgis:16-3.4
+    container_name: flowgate-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-flowgate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-flowgate_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-flowgate}
+    ports:
+      - "5432:5432"
+    volumes:
+      - flowgate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowgate -d flowgate"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: flowgate-redis
+    ports:
+      - "6379:6379"
+    profiles: ["with-redis"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  allocation-service:
+    build:
+      context: ./backend/allocation-service
+    container_name: flowgate-allocation
+    environment:
+      ALLOCATION_WEIGHT_CAPACITY: 0.25
+      ALLOCATION_WEIGHT_CONGESTION: 0.20
+      ALLOCATION_WEIGHT_GHAT_DISTANCE: 0.25
+      ALLOCATION_WEIGHT_OCCUPANCY: 0.15
+      ALLOCATION_WEIGHT_ACCESSIBILITY: 0.15
+      ALLOCATION_DEMO_TRAFFIC_MODE: "true"
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+    container_name: flowgate-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      allocation-service:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 4000
+      CORS_ORIGIN: http://localhost:5173
+      DATABASE_URL: postgresql://flowgate:flowgate_dev_password@postgres:5432/flowgate?schema=public
+      ALLOCATION_SERVICE_URL: http://allocation-service:8001
+      OSRM_BASE_URL: ${OSRM_BASE_URL:-http://osrm:5000}
+      QR_SIGNING_SECRET: ${QR_SIGNING_SECRET:-change-this-to-a-strong-32-char-secret-in-production}
+      QR_PASS_TTL_HOURS: 24
+      REDIS_URL: ${REDIS_URL:-}
+    ports:
+      - "4000:4000"
+
+volumes:
+  flowgate_pgdata:

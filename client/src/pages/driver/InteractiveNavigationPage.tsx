@@ -1,16 +1,19 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle,
-  GitBranch,
   Minus,
   Navigation,
   Plus,
   QrCode,
+  RefreshCw,
   RotateCcw,
 } from 'lucide-react';
+import { ApiError, getBookingRouteApi } from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
 import type { TrafficLevel } from '../../types/parking';
 
@@ -21,16 +24,30 @@ const LEVEL_COLORS: Record<TrafficLevel, string> = {
   closed: '#64748B',
 };
 
+const DEFAULT_ORIGIN: [number, number] = [17.0531, 81.8165];
+const DEFAULT_LOT: [number, number] = [17.0038, 81.7805];
+const DEFAULT_GHAT: [number, number] = [17.0005, 81.7689];
+
 export const InteractiveNavigationPage: React.FC = () => {
-  const { state } = useParking();
-  const booking =
-    state.bookings.find((b) => b.id === state.activeBookingId) ?? state.bookings[0];
+  const {
+    state,
+    activeDriverBooking,
+    driverBookingsLoading,
+    driverSession,
+    refreshActiveBooking,
+  } = useParking();
+  const booking = activeDriverBooking;
   const area = state.parkingAreas.find((a) => a.id === booking?.parkingAreaId);
 
-  const [scale, setScale] = useState(1);
-  const [altActive, setAltActive] = useState(false);
   const [navActive, setNavActive] = useState(false);
   const [navStep, setNavStep] = useState(0);
+  const [routeError, setRouteError] = useState('');
+  const [routeLoading, setRouteLoading] = useState(false);
+
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const boundsRef = useRef<L.LatLngBounds | null>(null);
 
   const corridorMap = useMemo(
     () => new Map(state.corridors.map((c) => [c.id, c])),
@@ -38,57 +55,265 @@ export const InteractiveNavigationPage: React.FC = () => {
   );
 
   const primaryCorridor = corridorMap.get(area?.corridorId ?? 'road-stadium');
-  const nh16 = corridorMap.get('road-nh16');
-  const stadium = corridorMap.get('road-stadium');
-  const koti = corridorMap.get('road-koti');
-  const bridge = corridorMap.get('road-bridge');
+  const trafficLevel: TrafficLevel =
+    booking?.trafficCongestionLevel ?? primaryCorridor?.level ?? 'low';
 
-  const isPrimaryDisrupted =
-    primaryCorridor?.level === 'closed' || primaryCorridor?.level === 'heavy';
+  const originLatLng: [number, number] = booking?.originCoords
+    ? [booking.originCoords.latitude, booking.originCoords.longitude]
+    : DEFAULT_ORIGIN;
+  const lotLatLng: [number, number] = booking?.lotCoords
+    ? [booking.lotCoords.latitude, booking.lotCoords.longitude]
+    : DEFAULT_LOT;
+  const ghatLatLng: [number, number] = booking?.ghatCoords
+    ? [booking.ghatCoords.latitude, booking.ghatCoords.longitude]
+    : DEFAULT_GHAT;
 
-  const navSteps = useMemo(
-    () => [
-      {
-        instruction: `Head south from ${booking.currentLocation} on NH-16 Bypass`,
-        dist: `${altActive ? '4.8' : '4.1'} km remaining`,
-        x: 70,
-        y: 75,
-      },
-      {
-        instruction: altActive
-          ? 'Take Morampudi Junction service lane toward Riverfront'
-          : 'Exit onto Stadium Road toward Pushkar Sector',
-        dist: '2.3 km remaining',
-        x: altActive ? 70 : 195,
-        y: altActive ? 250 : 110,
-      },
-      {
-        instruction: `Turn left into ${booking.gateName}`,
-        dist: '0.4 km remaining',
-        x: altActive ? 150 : 290,
-        y: altActive ? 320 : 190,
-      },
-      {
-        instruction: `Arrived at ${booking.parkingAreaName} • Park at Slot ${booking.slotId}`,
-        dist: 'Show QR Pass at Gate',
-        x: 255,
-        y: 340,
-      },
-    ],
-    [altActive, booking]
+  const hasOsrmRoute = Boolean(
+    booking?.routeAvailable &&
+      booking.routeGeometry?.coordinates &&
+      booking.routeGeometry.coordinates.length >= 2
   );
 
+  const osrmLatLngs = useMemo<[number, number][]>(() => {
+    if (!hasOsrmRoute || !booking?.routeGeometry?.coordinates) return [];
+    return booking.routeGeometry.coordinates.map(([lng, lat]) => [lat, lng]);
+  }, [hasOsrmRoute, booking?.routeGeometry?.coordinates]);
+
+  const navSteps = useMemo(() => {
+    if (!booking || !hasOsrmRoute || !booking.routeSteps || booking.routeSteps.length === 0) {
+      return [];
+    }
+    return booking.routeSteps.map((step) => ({
+      instruction: step.instruction,
+      dist:
+        step.distanceMeters >= 1000
+          ? `${(step.distanceMeters / 1000).toFixed(1)} km`
+          : `${step.distanceMeters} m`,
+      latLng: step.location
+        ? ([step.location[1], step.location[0]] as [number, number])
+        : originLatLng,
+    }));
+  }, [booking, hasOsrmRoute, originLatLng]);
+
   useEffect(() => {
-    if (!navActive) return;
+    if (!hasOsrmRoute || navSteps.length === 0) {
+      setNavActive(false);
+      setNavStep(0);
+    }
+  }, [hasOsrmRoute, navSteps.length]);
+
+  useEffect(() => {
+    if (!navActive || !hasOsrmRoute || navSteps.length === 0) return;
     const id = window.setInterval(() => {
       setNavStep((prev) => (prev < navSteps.length - 1 ? prev + 1 : prev));
     }, 3200);
     return () => window.clearInterval(id);
-  }, [navActive, navSteps.length]);
+  }, [navActive, hasOsrmRoute, navSteps.length]);
 
-  const currentPos = navActive ? navSteps[navStep] : navSteps[0];
-  const etaMins = altActive ? booking.estTravelMin + 5 : booking.estTravelMin;
-  const distKm = altActive ? '7.2 km' : '6.4 km';
+  // Fetch route if backend booking exists without route geometry
+  const handleFetchRoute = useCallback(async () => {
+    if (!booking?.isBackendBacked || !driverSession?.token) return;
+    setRouteLoading(true);
+    setRouteError('');
+    try {
+      await getBookingRouteApi(booking.backendId ?? booking.id);
+      await refreshActiveBooking(booking.id);
+    } catch (err) {
+      setRouteError(
+        err instanceof ApiError
+          ? err.message
+          : 'OSRM routing service is currently unavailable.'
+      );
+    } finally {
+      setRouteLoading(false);
+    }
+  }, [
+    booking?.id,
+    booking?.backendId,
+    booking?.isBackendBacked,
+    driverSession?.token,
+    refreshActiveBooking,
+  ]);
+
+  useEffect(() => {
+    if (booking?.isBackendBacked && !booking.routeAvailable && driverSession?.token) {
+      void handleFetchRoute();
+    }
+  }, [
+    booking?.id,
+    booking?.isBackendBacked,
+    booking?.routeAvailable,
+    driverSession?.token,
+    handleFetchRoute,
+  ]);
+
+  // Initialize Leaflet map once
+  useEffect(() => {
+    if (!mapContainerRef.current || mapRef.current) return;
+
+    const map = L.map(mapContainerRef.current, {
+      zoomControl: false,
+      attributionControl: true,
+    }).setView(lotLatLng, 13);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
+    }).addTo(map);
+
+    const group = L.layerGroup().addTo(map);
+    mapRef.current = map;
+    layerGroupRef.current = group;
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      layerGroupRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Render markers and OSRM polyline when route or active navigation step changes
+  useEffect(() => {
+    const map = mapRef.current;
+    const group = layerGroupRef.current;
+    if (!map || !group || !booking) return;
+
+    group.clearLayers();
+
+    const originIcon = L.divIcon({
+      className: '',
+      html: `<div style="width:18px;height:18px;border-radius:9999px;background:#0F294A;border:3px solid #FFFFFF;box-shadow:0 2px 6px rgba(0,0,0,0.35);"></div>`,
+      iconSize: [18, 18],
+      iconAnchor: [9, 9],
+    });
+    const lotIcon = L.divIcon({
+      className: '',
+      html: `<div style="padding:4px 8px;border-radius:6px;background:#006A61;color:#FFFFFF;font-weight:700;font-size:12px;border:2px solid #FFFFFF;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">P ${booking.slotId}</div>`,
+      iconSize: [86, 28],
+      iconAnchor: [43, 14],
+    });
+    const ghatIcon = L.divIcon({
+      className: '',
+      html: `<div style="padding:3px 7px;border-radius:9999px;background:#D97706;color:#FFFFFF;font-weight:700;font-size:11px;border:2px solid #FFFFFF;box-shadow:0 2px 6px rgba(0,0,0,0.35);white-space:nowrap;">${booking.destinationGhat}</div>`,
+      iconSize: [110, 24],
+      iconAnchor: [55, 12],
+    });
+
+    L.marker(originLatLng, { icon: originIcon })
+      .bindPopup(`<strong>Origin</strong><br/>${booking.currentLocation}`)
+      .addTo(group);
+
+    L.marker(lotLatLng, { icon: lotIcon })
+      .bindPopup(
+        `<strong>${booking.parkingAreaName}</strong><br/>Slot ${booking.slotId} • ${booking.gateName}`
+      )
+      .addTo(group);
+
+    L.marker(ghatLatLng, { icon: ghatIcon })
+      .bindPopup(`<strong>${booking.destinationGhat}</strong><br/>Shuttle Bay: ${booking.shuttleBay}`)
+      .addTo(group);
+
+    const routeColor = LEVEL_COLORS[trafficLevel] ?? '#0F294A';
+
+    if (hasOsrmRoute && osrmLatLngs.length >= 2) {
+      L.polyline(osrmLatLngs, {
+        color: '#0F294A',
+        weight: 7,
+        opacity: 0.88,
+      }).addTo(group);
+
+      L.polyline(osrmLatLngs, {
+        color: routeColor,
+        weight: 3.5,
+        opacity: 0.95,
+      }).addTo(group);
+    }
+
+    if (navActive && hasOsrmRoute && navSteps[navStep]) {
+      const activeCursor = L.divIcon({
+        className: '',
+        html: `<div style="width:20px;height:20px;border-radius:9999px;background:#D97706;border:3px solid #FFFFFF;box-shadow:0 0 0 6px rgba(217,119,6,0.28);"></div>`,
+        iconSize: [20, 20],
+        iconAnchor: [10, 10],
+      });
+      L.marker(navSteps[navStep].latLng, { icon: activeCursor }).addTo(group);
+    }
+
+    const pointsToFit: [number, number][] = [
+      originLatLng,
+      lotLatLng,
+      ghatLatLng,
+      ...osrmLatLngs,
+    ];
+    const bounds = L.latLngBounds(pointsToFit);
+    boundsRef.current = bounds;
+    map.fitBounds(bounds, { padding: [40, 40], maxZoom: 15 });
+  }, [
+    booking,
+    originLatLng,
+    lotLatLng,
+    ghatLatLng,
+    hasOsrmRoute,
+    osrmLatLngs,
+    navActive,
+    navStep,
+    navSteps,
+    trafficLevel,
+  ]);
+
+  if (!booking) {
+    return (
+      <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
+        <header className="sticky top-0 z-30 bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm">
+          <Link
+            to="/driver/dashboard"
+            aria-label="Back"
+            className="w-10 h-10 rounded-full flex items-center justify-center text-light-primary hover:bg-light-surface-container-low"
+          >
+            <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+          </Link>
+          <span className="font-headline text-title-md text-light-primary">
+            Route Navigation
+          </span>
+          <span className="w-10" />
+        </header>
+        <main className="flex-1 px-gutter-md py-gutter-xl max-w-md w-full mx-auto flex flex-col items-center justify-center text-center gap-gutter-md">
+          <p className="font-body text-body-md text-light-on-surface-variant">
+            {driverBookingsLoading
+              ? 'Recovering your route coordinates...'
+              : 'No active booking found to navigate to.'}
+          </p>
+          <Link
+            to={driverSession ? '/driver/register' : '/driver/dashboard'}
+            className="inline-flex items-center justify-center min-h-[44px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg"
+          >
+            {driverSession ? 'Register & Allocate Slot' : 'Back to Dashboard'}
+          </Link>
+        </main>
+      </div>
+    );
+  }
+
+  const currentPos = hasOsrmRoute && navSteps.length > 0 ? navSteps[navStep] : undefined;
+  const etaDisplay =
+    hasOsrmRoute && typeof booking.estTravelMin === 'number'
+      ? `${booking.estTravelMin} min`
+      : 'ETA unavailable';
+  const distKm =
+    hasOsrmRoute && typeof booking.routeDistanceKm === 'number'
+      ? `${booking.routeDistanceKm.toFixed(1)} km`
+      : 'Route pending';
+  const trafficSummary =
+    trafficLevel === 'closed'
+      ? 'Corridor Closed — Follow Gate Signage'
+      : trafficLevel === 'heavy'
+        ? 'Heavy Congestion Reported'
+        : trafficLevel === 'moderate'
+          ? 'Moderate Traffic Flow'
+          : 'Smooth Traffic Flow';
+  const isTrafficElevated =
+    trafficLevel === 'closed' || trafficLevel === 'heavy' || trafficLevel === 'moderate';
 
   return (
     <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
@@ -119,7 +344,7 @@ export const InteractiveNavigationPage: React.FC = () => {
       </header>
 
       {/* Live Turn-by-Turn Banner when active */}
-      {navActive && (
+      {navActive && hasOsrmRoute && currentPos && (
         <div className="bg-light-primary text-light-on-primary px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm z-20">
           <div className="flex items-center gap-gutter-sm">
             <Navigation className="w-5 h-5 text-saffron shrink-0" />
@@ -162,7 +387,7 @@ export const InteractiveNavigationPage: React.FC = () => {
         <div className="absolute top-gutter-md right-gutter-md z-20 flex flex-col bg-light-surface-container-lowest border border-light-outline-variant rounded-md shadow-sm overflow-hidden">
           <button
             type="button"
-            onClick={() => setScale((s) => Math.min(1.75, +(s + 0.15).toFixed(2)))}
+            onClick={() => mapRef.current?.zoomIn()}
             aria-label="Zoom in"
             className="w-9 h-9 flex items-center justify-center text-light-primary hover:bg-light-surface-container-low border-b border-light-outline-variant"
           >
@@ -170,7 +395,7 @@ export const InteractiveNavigationPage: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setScale((s) => Math.max(0.85, +(s - 0.15).toFixed(2)))}
+            onClick={() => mapRef.current?.zoomOut()}
             aria-label="Zoom out"
             className="w-9 h-9 flex items-center justify-center text-light-primary hover:bg-light-surface-container-low border-b border-light-outline-variant"
           >
@@ -178,7 +403,11 @@ export const InteractiveNavigationPage: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setScale(1)}
+            onClick={() => {
+              if (mapRef.current && boundsRef.current) {
+                mapRef.current.fitBounds(boundsRef.current, { padding: [40, 40], maxZoom: 15 });
+              }
+            }}
             aria-label="Reset zoom"
             className="w-9 h-9 flex items-center justify-center text-light-primary hover:bg-light-surface-container-low"
           >
@@ -186,161 +415,16 @@ export const InteractiveNavigationPage: React.FC = () => {
           </button>
         </div>
 
-        {/* Vector OSM Map Canvas */}
-        <div className="flex-1 relative overflow-hidden flex items-center justify-center max-w-3xl w-full mx-auto">
-          <svg
-            viewBox="0 0 390 520"
-            className="w-full h-full max-h-[540px] object-contain transition-transform duration-surface-enter"
-            style={{ transform: `scale(${scale})` }}
-          >
-            <rect width="390" height="520" fill="#F1F5F9" />
-            <path
-              d="M0 100 H390 M0 200 H390 M0 300 H390 M0 400 H390 M90 0 V520 M195 0 V520 M300 0 V520"
-              stroke="#E2E8F0"
-              strokeWidth="1"
-            />
-            <rect x="20" y="130" width="75" height="60" rx="8" fill="#DCFCE7" />
-            <rect x="255" y="210" width="90" height="65" rx="8" fill="#DCFCE7" />
+        {/* Interactive Leaflet OSM Map Canvas */}
+        <div className="flex-1 relative overflow-hidden flex items-stretch w-full">
+          <div
+            ref={mapContainerRef}
+            aria-label="Interactive OpenStreetMap route map"
+            className="w-full min-h-[380px] flex-1 z-10"
+          />
 
-            {/* Godavari River */}
-            <path
-              d="M0 430 Q140 395 260 420 T390 405 L390 520 L0 520 Z"
-              fill="#99F6E4"
-              opacity="0.7"
-            />
-            <text
-              x="200"
-              y="472"
-              fill="#006A61"
-              fontSize="12"
-              fontWeight="600"
-              fontFamily="Instrument Sans"
-            >
-              GODAVARI RIVER
-            </text>
-
-            {/* Old Bridge / Closed Road Segment (Synced with Admin Traffic) */}
-            <path
-              d="M195 280 L195 390"
-              stroke={LEVEL_COLORS[bridge?.level ?? 'closed']}
-              strokeWidth="6"
-              strokeDasharray={bridge?.level === 'closed' ? '6 4' : undefined}
-              fill="none"
-            />
-            {bridge?.level === 'closed' && (
-              <>
-                <circle cx="195" cy="340" r="10" fill="#64748B" />
-                <text x="210" y="344" fill="#334155" fontSize="10" fontWeight="600">
-                  Bridge Closed
-                </text>
-              </>
-            )}
-
-            {/* Kotilingala Corridor Segment (Synced with Admin Traffic) */}
-            <path
-              d="M95 220 L195 280"
-              stroke={LEVEL_COLORS[koti?.level ?? 'heavy']}
-              strokeWidth="6"
-              strokeDasharray={koti?.level === 'closed' ? '6 4' : undefined}
-              fill="none"
-              strokeLinecap="round"
-            />
-
-            {/* Alternative Route (Morampudi) */}
-            <path
-              d="M70 75 L70 250 L150 320 L255 340"
-              stroke="#CA8A04"
-              strokeWidth="5"
-              strokeDasharray="8 5"
-              fill="none"
-              strokeLinecap="round"
-              opacity={altActive ? 1 : 0.45}
-            />
-
-            {/* Recommended Route (NH-16 + Stadium Rd synced with Admin Traffic) */}
-            <path
-              d="M70 75 L195 110 L290 190 L255 340"
-              stroke="#0F294A"
-              strokeWidth="7"
-              fill="none"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              opacity={altActive ? 0.35 : 1}
-            />
-            <path
-              d="M70 75 L195 110 L290 190"
-              stroke={LEVEL_COLORS[nh16?.level ?? 'low']}
-              strokeWidth="3.5"
-              fill="none"
-              strokeLinecap="round"
-              opacity={altActive ? 0.35 : 1}
-            />
-            <path
-              d="M290 190 L255 340"
-              stroke={LEVEL_COLORS[stadium?.level ?? 'moderate']}
-              strokeWidth="3.5"
-              strokeDasharray={stadium?.level === 'closed' ? '5 4' : undefined}
-              fill="none"
-              strokeLinecap="round"
-              opacity={altActive ? 0.35 : 1}
-            />
-
-            {/* Driver Live Marker */}
-            <circle cx={currentPos.x} cy={currentPos.y} r="15" fill="#0F294A" opacity="0.22" />
-            <circle
-              cx={currentPos.x}
-              cy={currentPos.y}
-              r="7"
-              fill={navActive ? '#D97706' : '#0F294A'}
-              stroke="#FFFFFF"
-              strokeWidth="2.5"
-            />
-            {!navActive && (
-              <>
-                <rect
-                  x="86"
-                  y="62"
-                  width="120"
-                  height="22"
-                  rx="4"
-                  fill="#FFFFFF"
-                  stroke="#C4C6CF"
-                />
-                <text x="94" y="77" fill="#1B1B1E" fontSize="10" fontWeight="600">
-                  You ({booking.currentLocation.split(' ')[0]})
-                </text>
-              </>
-            )}
-
-            {/* Assigned Parking Pin */}
-            <rect
-              x="241"
-              y="326"
-              width="28"
-              height="28"
-              rx="6"
-              fill="#006A61"
-              stroke="#FFFFFF"
-              strokeWidth="2"
-            />
-            <text x="255" y="344" textAnchor="middle" fill="#FFFFFF" fontSize="12" fontWeight="700">
-              P
-            </text>
-            <rect x="275" y="328" width="102" height="24" rx="4" fill="#0F294A" />
-            <text x="282" y="344" fill="#FFFFFF" fontSize="10" fontWeight="600">
-              Slot {booking.slotId}
-            </text>
-
-            {/* Destination Ghat Pin */}
-            <circle cx="255" cy="405" r="9" fill="#D97706" stroke="#FFFFFF" strokeWidth="2" />
-            <rect x="270" y="394" width="96" height="22" rx="4" fill="#FFEDE3" stroke="#D97706" />
-            <text x="277" y="409" fill="#6E3900" fontSize="10" fontWeight="600">
-              {booking.destinationGhat}
-            </text>
-          </svg>
-
-          <div className="absolute bottom-gutter-xs right-gutter-sm bg-light-surface-container-lowest/85 px-gutter-xs rounded text-label-sm text-light-on-surface-variant">
-            OpenStreetMap • Godavari GIS (Live Traffic Synced)
+          <div className="absolute bottom-gutter-xs right-gutter-sm z-20 bg-light-surface-container-lowest/90 px-gutter-xs rounded text-label-sm text-light-on-surface-variant">
+            Leaflet • OpenStreetMap &amp; OSRM Road Routing
           </div>
         </div>
 
@@ -351,68 +435,78 @@ export const InteractiveNavigationPage: React.FC = () => {
               <div>
                 <span
                   className={`inline-flex items-center px-gutter-sm py-gutter-xs rounded-full font-body text-label-sm mb-gutter-xs ${
-                    altActive
-                      ? 'bg-warning-container text-on-warning-container'
-                      : 'bg-success-container text-on-success-container'
+                    hasOsrmRoute
+                      ? 'bg-success-container text-on-success-container'
+                      : 'bg-warning-container text-on-warning-container'
                   }`}
                 >
-                  {altActive ? 'Alternative Route' : 'Recommended Route'}
+                  {hasOsrmRoute ? 'Recommended Route' : 'Route Unavailable'}
                 </span>
                 <h1 className="font-headline text-title-lg text-light-primary">
-                  {altActive ? 'Via Morampudi Junction (Alt)' : booking.routeSummary}
+                  {hasOsrmRoute ? booking.routeSummary : 'Follow Posted Gate Corridor Signage'}
                 </h1>
               </div>
               <div className="text-right tabular-nums shrink-0">
-                <p className="font-headline text-headline-sm text-light-secondary">{etaMins} min</p>
+                <p
+                  className={`font-headline ${
+                    hasOsrmRoute
+                      ? 'text-headline-sm text-light-secondary'
+                      : 'text-title-md text-light-on-surface-variant'
+                  }`}
+                >
+                  {etaDisplay}
+                </p>
                 <p className="font-body text-label-md text-light-on-surface-variant">{distKm}</p>
               </div>
             </div>
 
+            {!hasOsrmRoute && booking.isBackendBacked && (
+              <div className="rounded-md bg-warning-container/70 text-on-warning-container px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
+                <span className="font-body text-label-sm">
+                  {routeError || 'OSRM road route unavailable — showing lot & ghat pins only.'}
+                </span>
+                <button
+                  type="button"
+                  disabled={routeLoading}
+                  onClick={() => void handleFetchRoute()}
+                  className="inline-flex items-center gap-1 font-body text-label-sm underline shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${routeLoading ? 'animate-spin' : ''}`} />
+                  <span>Retry</span>
+                </button>
+              </div>
+            )}
+
             <div
               className={`flex items-center justify-between px-gutter-sm py-gutter-xs rounded ${
-                isPrimaryDisrupted && !altActive
-                  ? 'bg-warning-container/60'
-                  : 'bg-light-surface-container-low'
+                isTrafficElevated ? 'bg-warning-container/60' : 'bg-light-surface-container-low'
               }`}
             >
               <span className="font-body text-label-md text-light-on-surface-variant">
                 Traffic Condition
               </span>
-              {isPrimaryDisrupted && !altActive ? (
+              {isTrafficElevated ? (
                 <span className="font-body text-label-md text-on-warning-container flex items-center gap-gutter-xs">
                   <AlertTriangle className="w-4 h-4" aria-hidden="true" />
-                  <span>
-                    {primaryCorridor?.shortLabel}: {primaryCorridor?.level.toUpperCase()} — Alt
-                    Recommended
-                  </span>
+                  <span>{trafficSummary}</span>
                 </span>
               ) : (
                 <span className="font-body text-label-md text-success flex items-center gap-gutter-xs">
                   <CheckCircle className="w-4 h-4" aria-hidden="true" />
-                  <span>Smooth Flow (1 Diversion Avoided)</span>
+                  <span>{trafficSummary}</span>
                 </span>
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-gutter-sm">
+            <div>
               <button
                 type="button"
-                onClick={() => setAltActive((a) => !a)}
-                className="inline-flex items-center justify-center gap-gutter-xs min-h-[48px] px-gutter-sm py-gutter-sm rounded bg-light-surface-container-lowest text-light-primary border border-light-outline-variant hover:bg-light-surface-container-low"
-              >
-                <GitBranch className="w-4 h-4" aria-hidden="true" />
-                <span className="font-body text-label-md">
-                  {altActive ? 'Primary Route' : 'Alternative Routes'}
-                </span>
-              </button>
-
-              <button
-                type="button"
+                disabled={!hasOsrmRoute || navSteps.length === 0}
                 onClick={() => {
                   setNavActive((n) => !n);
                   setNavStep(0);
                 }}
-                className={`inline-flex items-center justify-center gap-gutter-xs min-h-[48px] px-gutter-sm py-gutter-sm rounded transition-colors ${
+                className={`w-full inline-flex items-center justify-center gap-gutter-xs min-h-[48px] px-gutter-sm py-gutter-sm rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                   navActive
                     ? 'bg-light-secondary text-light-on-secondary'
                     : 'bg-light-primary text-light-on-primary hover:opacity-90'
@@ -420,7 +514,11 @@ export const InteractiveNavigationPage: React.FC = () => {
               >
                 <Navigation className="w-4 h-4" aria-hidden="true" />
                 <span className="font-body text-label-md">
-                  {navActive ? 'Turn-by-Turn Active' : 'Start Navigation'}
+                  {!hasOsrmRoute || navSteps.length === 0
+                    ? 'Navigation Unavailable (No OSRM Route)'
+                    : navActive
+                      ? 'Turn-by-Turn Active'
+                      : 'Start Navigation'}
                 </span>
               </button>
             </div>

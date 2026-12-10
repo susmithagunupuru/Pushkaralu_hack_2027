@@ -1,0 +1,241 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum VehicleType {
+  CAR
+  TWO_WHEELER
+  SUV
+  VAN
+  BUS
+  OTHER
+}
+
+enum LotStatus {
+  OPERATIONAL
+  NEAR_FULL
+  FULL
+  MAINTENANCE
+  CLOSED
+}
+
+enum SlotStatus {
+  AVAILABLE
+  RESERVED
+  OCCUPIED
+  DISABLED
+}
+
+enum TrafficLevel {
+  LOW
+  MODERATE
+  HEAVY
+  CLOSED
+}
+
+enum BookingStatus {
+  RESERVED
+  OCCUPIED
+  COMPLETED
+  CANCELLED
+}
+
+enum QRPassStatus {
+  ACTIVE
+  USED
+  EXPIRED
+  REVOKED
+}
+
+enum GateAction {
+  ENTRY_VERIFIED
+  EXIT_VERIFIED
+  DUPLICATE_REJECTED
+  EXPIRED_REJECTED
+  INVALID_REJECTED
+}
+
+model Driver {
+  id                String    @id @default(uuid()) @db.Uuid
+  mobileNumber      String    @unique @map("mobile_number")
+  preferredLanguage String    @default("en") @map("preferred_language")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+  vehicles          Vehicle[]
+  bookings          Booking[]
+
+  @@map("drivers")
+}
+
+model Vehicle {
+  id                String      @id @default(uuid()) @db.Uuid
+  driverId          String      @map("driver_id") @db.Uuid
+  vehicleNumber     String      @unique @map("vehicle_number")
+  vehicleType       VehicleType @map("vehicle_type")
+  defaultPassengers Int         @default(1) @map("default_passengers")
+  createdAt         DateTime    @default(now()) @map("created_at")
+  updatedAt         DateTime    @updatedAt @map("updated_at")
+  driver            Driver      @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  bookings          Booking[]
+
+  @@index([driverId])
+  @@map("vehicles")
+}
+
+model ParkingZone {
+  id          String                                @id @default(uuid()) @db.Uuid
+  code        String                                @unique
+  name        String
+  ghatName    String                                @unique @map("ghat_name")
+  location    String
+  crowdStatus String                                @default("Smooth") @map("crowd_status")
+  latitude    Float
+  longitude   Float
+  geom        Unsupported("geometry(Point, 4326)")?
+  createdAt   DateTime                              @default(now()) @map("created_at")
+  updatedAt   DateTime                              @updatedAt @map("updated_at")
+  lots        ParkingLot[]
+  bookings    Booking[]
+
+  @@map("parking_zones")
+}
+
+model ParkingLot {
+  id                     String                                @id @default(uuid()) @db.Uuid
+  code                   String                                @unique
+  zoneId                 String                                @map("zone_id") @db.Uuid
+  name                   String
+  associatedGhat         String                                @map("associated_ghat")
+  allowedVehicleTypes    VehicleType[]                         @map("allowed_vehicle_types")
+  totalCapacity          Int                                   @map("total_capacity")
+  occupiedCount          Int                                   @default(0) @map("occupied_count")
+  reservedCount          Int                                   @default(0) @map("reserved_count")
+  disabledCount          Int                                   @default(0) @map("disabled_count")
+  distanceToGhatKm       Float                                 @map("distance_to_ghat_km")
+  shuttleFreqMin         Int                                   @default(4) @map("shuttle_freq_min")
+  gateName               String                                @map("gate_name")
+  shuttleBay             String                                @map("shuttle_bay")
+  corridorId             String                                @map("corridor_id")
+  corridorName           String                                @map("corridor_name")
+  trafficCongestionLevel TrafficLevel                          @default(MODERATE) @map("traffic_congestion_level")
+  trafficDataSource      String                                @default("configurable_demo") @map("traffic_data_source")
+  roadAccessibilityScore Float                                 @default(1.0) @map("road_accessibility_score")
+  status                 LotStatus                             @default(OPERATIONAL)
+  latitude               Float
+  longitude              Float
+  geom                   Unsupported("geometry(Point, 4326)")?
+  createdAt              DateTime                              @default(now()) @map("created_at")
+  updatedAt              DateTime                              @updatedAt @map("updated_at")
+  zone                   ParkingZone                           @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  slots                  ParkingSlot[]
+  bookings               Booking[]
+
+  @@index([zoneId])
+  @@index([associatedGhat])
+  @@index([status])
+  @@map("parking_lots")
+}
+
+model ParkingSlot {
+  id           String      @id @default(uuid()) @db.Uuid
+  code         String      @unique
+  slotLabel    String      @map("slot_label")
+  parkingLotId String      @map("parking_lot_id") @db.Uuid
+  vehicleType  VehicleType @map("vehicle_type")
+  status       SlotStatus  @default(AVAILABLE)
+  createdAt    DateTime    @default(now()) @map("created_at")
+  updatedAt    DateTime    @updatedAt @map("updated_at")
+  parkingLot   ParkingLot  @relation(fields: [parkingLotId], references: [id], onDelete: Cascade)
+  bookings     Booking[]
+
+  @@index([parkingLotId, status, vehicleType])
+  @@map("parking_slots")
+}
+
+model Booking {
+  id               String        @id @default(uuid()) @db.Uuid
+  bookingRef       String        @unique @map("booking_ref")
+  idempotencyKey   String?       @unique @map("idempotency_key")
+  driverId         String        @map("driver_id") @db.Uuid
+  vehicleId        String        @map("vehicle_id") @db.Uuid
+  parkingZoneId    String        @map("parking_zone_id") @db.Uuid
+  parkingLotId     String        @map("parking_lot_id") @db.Uuid
+  parkingSlotId    String        @map("parking_slot_id") @db.Uuid
+  passengers       Int
+  destinationGhat  String        @map("destination_ghat")
+  originLabel      String        @map("origin_label")
+  originLat        Float         @map("origin_lat")
+  originLng        Float         @map("origin_lng")
+  status           BookingStatus @default(RESERVED)
+  routeAvailable   Boolean       @default(false) @map("route_available")
+  routeDistanceKm  Float?        @map("route_distance_km")
+  routeDurationMin Int?          @map("route_duration_min")
+  routeGeometry    Json?         @map("route_geometry")
+  routeSummary     String?       @map("route_summary")
+  routeSteps       Json?         @map("route_steps")
+  routeProvider    String        @default("osrm") @map("route_provider")
+  allocationScore  Float         @map("allocation_score")
+  scoreBreakdown   Json          @map("score_breakdown")
+  allocatedAt      DateTime      @default(now()) @map("allocated_at")
+  entryTime        DateTime?     @map("entry_time")
+  exitTime         DateTime?     @map("exit_time")
+  cancelledAt      DateTime?     @map("cancelled_at")
+  createdAt        DateTime      @default(now()) @map("created_at")
+  updatedAt        DateTime      @updatedAt @map("updated_at")
+  driver           Driver        @relation(fields: [driverId], references: [id], onDelete: Cascade)
+  vehicle          Vehicle       @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  parkingZone      ParkingZone   @relation(fields: [parkingZoneId], references: [id], onDelete: Restrict)
+  parkingLot       ParkingLot    @relation(fields: [parkingLotId], references: [id], onDelete: Restrict)
+  parkingSlot      ParkingSlot   @relation(fields: [parkingSlotId], references: [id], onDelete: Restrict)
+  qrPass           QRPass?
+  gateLogs         GateLog[]
+
+  @@index([driverId])
+  @@index([vehicleId])
+  @@index([parkingLotId])
+  @@index([parkingSlotId])
+  @@index([status])
+  @@map("bookings")
+}
+
+model QRPass {
+  id          String       @id @default(uuid()) @db.Uuid
+  bookingId   String       @unique @map("booking_id") @db.Uuid
+  tokenId     String       @unique @map("token_id")
+  tokenHash   String       @unique @map("token_hash")
+  signedToken String       @map("signed_token")
+  status      QRPassStatus @default(ACTIVE)
+  expiresAt   DateTime     @map("expires_at")
+  usedAt      DateTime?    @map("used_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  updatedAt   DateTime     @updatedAt @map("updated_at")
+  booking     Booking      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  gateLogs    GateLog[]
+
+  @@index([status])
+  @@map("qr_passes")
+}
+
+model GateLog {
+  id             String     @id @default(uuid()) @db.Uuid
+  bookingId      String?    @map("booking_id") @db.Uuid
+  qrPassId       String?    @map("qr_pass_id") @db.Uuid
+  idempotencyKey String?    @unique @map("idempotency_key")
+  gateName       String     @map("gate_name")
+  action         GateAction
+  operatorId     String?    @map("operator_id")
+  notes          String?
+  scannedAt      DateTime   @default(now()) @map("scanned_at")
+  booking        Booking?   @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  qrPass         QRPass?    @relation(fields: [qrPassId], references: [id], onDelete: SetNull)
+
+  @@index([bookingId])
+  @@index([qrPassId])
+  @@index([scannedAt])
+  @@map("gate_logs")
+}
