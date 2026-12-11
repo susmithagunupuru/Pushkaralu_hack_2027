@@ -1,6 +1,28 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { io, type Socket } from 'socket.io-client';
 import { INITIAL_STATE } from '../data/initialState';
 import { TRANSLATIONS } from '../data/i18n';
+import {
+  allocateBookingApi,
+  ApiError,
+  cancelBookingApi,
+  demoDriverLoginApi,
+  getBookingApi,
+  getDriverBookingsHistoryApi,
+  getDriverMeApi,
+  getGhatZonesApi,
+  getParkingLotsApi,
+  registerAuthExpiredHandler,
+  registerDriverApi,
+  setDriverAuthSessionToken,
+  SOCKET_URL,
+  type BackendBookingDto,
+  type BackendGhatZoneDto,
+  type BackendParkingLotDto,
+  type DriverAuthSessionResponse,
+  type DriverBookingHistoryItemDto,
+  type DriverBookingHistoryResponse,
+} from '../services/api';
 import type {
   Booking,
   GhatCrowdStatus,
@@ -12,7 +34,18 @@ import type {
 } from '../types/parking';
 
 const STORAGE_KEY = 'godavari_smart_parking_state_v1';
+const DRIVER_AUTH_STORAGE_KEY = 'flowgate_driver_auth_v1';
 const CHANNEL_NAME = 'godavari_smart_parking_sync';
+
+export interface DriverAuthSession {
+  token: string;
+  expiresAt: string;
+  driver: {
+    id: string;
+    mobileNumber: string;
+    preferredLanguage: string;
+  };
+}
 
 export interface VehicleRegistrationInput {
   vehicleNumber: string;
@@ -21,6 +54,14 @@ export interface VehicleRegistrationInput {
   mobileNumber: string;
   destinationGhat: string;
   currentLocation: string;
+  originLat?: number;
+  originLng?: number;
+}
+
+export interface PendingDriverAllocation {
+  vehicleId: string;
+  input: VehicleRegistrationInput;
+  idempotencyKey: string;
 }
 
 export interface ComputedKPIs {
@@ -40,11 +81,33 @@ export interface ComputedKPIs {
 interface ParkingContextValue {
   state: ParkingState;
   kpis: ComputedKPIs;
+  pendingAllocation: PendingDriverAllocation | null;
+  driverSession: DriverAuthSession | null;
+  driverAuthNotice: string;
+  liveGhats: BackendGhatZoneDto[];
+  ghatsLoading: boolean;
+  ghatsError: string | null;
+  driverBookings: Booking[];
+  activeDriverBooking: Booking | null;
+  driverBookingHistory: DriverBookingHistoryItemDto[];
+  historyPagination: DriverBookingHistoryResponse['pagination'] | null;
+  driverBookingsLoading: boolean;
+  driverBookingsError: string | null;
   t: (key: string) => string;
   setLanguage: (lang: Language) => void;
   cycleLanguage: () => void;
+  demoDriverLogin: (mobileNumber: string) => Promise<DriverAuthSession>;
+  driverLogout: () => void;
+  clearDriverAuthNotice: () => void;
+  syncBackendGhatZones: () => Promise<void>;
+  recoverDriverBookings: (page?: number, limit?: number) => Promise<void>;
+  selectDriverBooking: (idOrRef: string) => Promise<Booking | null>;
+  submitDriverRegistration: (input: VehicleRegistrationInput) => Promise<PendingDriverAllocation>;
+  executePendingAllocation: () => Promise<Booking>;
+  refreshActiveBooking: (idOrRef?: string) => Promise<Booking | null>;
+  syncBackendParkingLots: () => Promise<void>;
   registerVehicleAndAllocate: (input: VehicleRegistrationInput) => Booking;
-  cancelBooking: (bookingId: string) => void;
+  cancelBooking: (bookingId: string) => Promise<void>;
   setActiveBookingId: (bookingId: string) => void;
   staffLogin: (staffId: string, zoneId: string) => void;
   staffLogout: () => void;
@@ -74,7 +137,7 @@ interface ParkingContextValue {
   resetDemoData: () => void;
 }
 
-const ParkingContext = createContext<ParkingContextValue | null>(null);
+export const ParkingContext = createContext<ParkingContextValue | null>(null);
 
 function formatNowTime(): string {
   const now = new Date();
@@ -110,8 +173,145 @@ function loadInitialState(): ParkingState {
   }
 }
 
+export function mapBackendBookingToFrontend(dto: BackendBookingDto): Booking {
+  const estTravelMin =
+    dto.route.available && typeof dto.route.durationMin === 'number'
+      ? dto.route.durationMin
+      : null;
+
+  return {
+    id: dto.bookingRef,
+    backendId: dto.id,
+    vehicleNumber: dto.vehicle.vehicleNumber,
+    vehicleType: dto.vehicle.vehicleType,
+    passengers: dto.passengers,
+    mobileNumber: dto.driver.mobileNumber,
+    destinationGhat: dto.destinationGhat,
+    parkingZoneName: dto.parkingZone.name,
+    parkingAreaId: dto.parkingLot.code,
+    parkingAreaName: dto.parkingLot.name,
+    slotId: dto.parkingSlot.code,
+    distanceToGhatKm: dto.parkingLot.distanceToGhatKm,
+    estTravelMin,
+    routeSummary: dto.route.available
+      ? (dto.route.summary ?? `Via ${dto.parkingLot.corridorName}`)
+      : 'Road route unavailable',
+    routeAvailable: dto.route.available,
+    routeDistanceKm: dto.route.distanceKm,
+    routeGeometry: dto.route.geometry,
+    routeSteps: dto.route.steps,
+    trafficCongestionLevel: dto.parkingLot.trafficCongestionLevel,
+    originCoords: {
+      latitude: dto.origin.latitude,
+      longitude: dto.origin.longitude,
+    },
+    lotCoords: {
+      latitude: dto.parkingLot.latitude,
+      longitude: dto.parkingLot.longitude,
+    },
+    ghatCoords: {
+      latitude: dto.parkingZone.latitude,
+      longitude: dto.parkingZone.longitude,
+    },
+    qrSignedToken: dto.qrPass?.signedToken,
+    qrImageDataUrl: dto.qrPass?.qrImageDataUrl ?? null,
+    qrExpiresAt: dto.qrPass?.expiresAt,
+    qrStatus: dto.qrPass?.status,
+    allocationScore: dto.allocation.score,
+    isBackendBacked: true,
+    shuttleBay: dto.parkingLot.shuttleBay,
+    gateName: dto.parkingLot.gateName,
+    status: dto.status,
+    createdAt: new Date(dto.createdAt).toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).toUpperCase(),
+    entryTime: dto.entryTime
+      ? new Date(dto.entryTime).toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        }).toUpperCase()
+      : undefined,
+    exitTime: dto.exitTime
+      ? new Date(dto.exitTime).toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: true,
+        }).toUpperCase()
+      : undefined,
+    currentLocation: dto.origin.label,
+  };
+}
+
+function mapLotStatus(status: string): ParkingArea['status'] {
+  if (status === 'FULL') return 'Full';
+  if (status === 'NEAR_FULL') return 'Near Full';
+  if (status === 'MAINTENANCE' || status === 'CLOSED') return 'Maintenance';
+  return 'Operational';
+}
+
+function isDriverSessionValid(session: DriverAuthSession | null): session is DriverAuthSession {
+  if (!session?.token || !session?.expiresAt) return false;
+  const expiresMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+
+function loadInitialDriverSession(): {
+  session: DriverAuthSession | null;
+  expiredNotice: string;
+} {
+  try {
+    const raw = localStorage.getItem(DRIVER_AUTH_STORAGE_KEY);
+    if (!raw) return { session: null, expiredNotice: '' };
+    const parsed = JSON.parse(raw) as DriverAuthSession;
+    if (!isDriverSessionValid(parsed)) {
+      localStorage.removeItem(DRIVER_AUTH_STORAGE_KEY);
+      setDriverAuthSessionToken(null);
+      return {
+        session: null,
+        expiredNotice: 'Your driver session has expired. Please sign in again.',
+      };
+    }
+    setDriverAuthSessionToken(parsed.token);
+    return { session: parsed, expiredNotice: '' };
+  } catch {
+    setDriverAuthSessionToken(null);
+    return { session: null, expiredNotice: '' };
+  }
+}
+
 export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<ParkingState>(loadInitialState);
+  const initialAuth = useMemo(() => loadInitialDriverSession(), []);
+  const [driverSession, setDriverSession] = useState<DriverAuthSession | null>(
+    initialAuth.session
+  );
+  const [driverAuthNotice, setDriverAuthNotice] = useState<string>(initialAuth.expiredNotice);
+  const [liveGhats, setLiveGhats] = useState<BackendGhatZoneDto[]>([]);
+  const [ghatsLoading, setGhatsLoading] = useState<boolean>(true);
+  const [ghatsError, setGhatsError] = useState<string | null>(null);
+  const [driverBookings, setDriverBookings] = useState<Booking[]>([]);
+  const [activeDriverBookingId, setActiveDriverBookingId] = useState<string | null>(null);
+  const [driverBookingHistory, setDriverBookingHistory] = useState<
+    DriverBookingHistoryItemDto[]
+  >([]);
+  const [historyPagination, setHistoryPagination] = useState<
+    DriverBookingHistoryResponse['pagination'] | null
+  >(null);
+  const [driverBookingsLoading, setDriverBookingsLoading] = useState<boolean>(false);
+  const [driverBookingsError, setDriverBookingsError] = useState<string | null>(null);
+  const socketRef = useRef<Socket | null>(null);
+  const [pendingAllocation, setPendingAllocation] =
+    useState<PendingDriverAllocation | null>(() => {
+      try {
+        const raw = sessionStorage.getItem('flowgate_pending_allocation');
+        return raw ? (JSON.parse(raw) as PendingDriverAllocation) : null;
+      } catch {
+        return null;
+      }
+    });
 
   const persistAndBroadcast = useCallback((next: ParkingState) => {
     try {
@@ -264,6 +464,463 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   }, [updateState]);
 
+  const syncBackendParkingLots = useCallback(async () => {
+    try {
+      const lots: BackendParkingLotDto[] = await getParkingLotsApi();
+      if (!lots.length) return;
+      const lotMap = new Map(lots.map((l) => [l.code, l]));
+      updateState((prev) => ({
+        ...prev,
+        parkingAreas: prev.parkingAreas.map((area) => {
+          const remote = lotMap.get(area.id);
+          if (!remote) return area;
+          return {
+            ...area,
+            name: remote.name,
+            associatedGhat: remote.associatedGhat,
+            vehicleTypes: remote.allowedVehicleTypes,
+            capacity: remote.totalCapacity,
+            occupied: remote.occupiedCount,
+            reserved: remote.reservedCount,
+            disabledCount: remote.disabledCount,
+            distanceKm: remote.distanceToGhatKm,
+            shuttleFreqMin: remote.shuttleFreqMin,
+            gateName: remote.gateName,
+            shuttleBay: remote.shuttleBay,
+            status: mapLotStatus(remote.status),
+          };
+        }),
+      }));
+    } catch {
+      // Backend optional during offline demo preview
+    }
+  }, [updateState]);
+
+  const syncBackendGhatZones = useCallback(async () => {
+    setGhatsLoading(true);
+    try {
+      const zones = await getGhatZonesApi();
+      setLiveGhats(zones);
+      setGhatsError(null);
+      if (zones.length > 0) {
+        const zoneMap = new Map(zones.map((z) => [z.ghatName, z]));
+        updateState((prev) => ({
+          ...prev,
+          ghats: prev.ghats.map((g) => {
+            const remote = zoneMap.get(g.name);
+            if (!remote) return g;
+            const crowd =
+              remote.crowdStatus === 'Smooth' ||
+              remote.crowdStatus === 'Moderate-High' ||
+              remote.crowdStatus === 'Congested' ||
+              remote.crowdStatus === 'Restricted'
+                ? remote.crowdStatus
+                : g.crowdStatus;
+            return {
+              ...g,
+              location: remote.location,
+              crowdStatus: crowd,
+              associatedParkingNames:
+                remote.associatedParkingNames || g.associatedParkingNames,
+            };
+          }),
+        }));
+      }
+    } catch (err) {
+      setGhatsError(
+        err instanceof ApiError
+          ? err.message
+          : 'Unable to fetch live ghat availability from server.'
+      );
+    } finally {
+      setGhatsLoading(false);
+    }
+  }, [updateState]);
+
+  const clearDriverSession = useCallback((notice = '') => {
+    setDriverAuthSessionToken(null);
+    setDriverSession(null);
+    setPendingAllocation(null);
+    setDriverBookings([]);
+    setDriverBookingHistory([]);
+    setHistoryPagination(null);
+    setActiveDriverBookingId(null);
+    setDriverBookingsError(null);
+    try {
+      localStorage.removeItem(DRIVER_AUTH_STORAGE_KEY);
+      sessionStorage.removeItem('flowgate_pending_allocation');
+    } catch {
+      // ignore storage errors
+    }
+    if (notice) {
+      setDriverAuthNotice(notice);
+    }
+  }, []);
+
+  const recoverDriverBookings = useCallback(
+    async (page = 1, limit = 10) => {
+      if (!driverSession?.token) {
+        setDriverBookings([]);
+        setDriverBookingHistory([]);
+        setHistoryPagination(null);
+        setActiveDriverBookingId(null);
+        return;
+      }
+
+      setDriverBookingsLoading(true);
+      setDriverBookingsError(null);
+      try {
+        const [profile, history] = await Promise.all([
+          getDriverMeApi(),
+          getDriverBookingsHistoryApi({ page, limit }),
+        ]);
+
+        setDriverBookingHistory(history.items);
+        setHistoryPagination(history.pagination);
+
+        // Identify candidate booking IDs to recover full QR + route state from PostgreSQL
+        const candidateIds = Array.from(
+          new Set([
+            ...history.items
+              .filter((b) => b.status === 'RESERVED' || b.status === 'OCCUPIED')
+              .map((b) => b.id),
+            ...profile.bookings.slice(0, 3).map((b) => b.id),
+            ...history.items.slice(0, 3).map((b) => b.id),
+          ])
+        ).slice(0, 5);
+
+        if (candidateIds.length === 0) {
+          setDriverBookings([]);
+          setActiveDriverBookingId(null);
+          return;
+        }
+
+        const fetched = await Promise.all(
+          candidateIds.map((id) => getBookingApi(id).catch(() => null))
+        );
+        const mappedList = fetched
+          .filter((b): b is BackendBookingDto => b !== null)
+          .map(mapBackendBookingToFrontend);
+
+        setDriverBookings(mappedList);
+        if (mappedList.length > 0) {
+          const preferred =
+            mappedList.find((b) => b.status === 'RESERVED' || b.status === 'OCCUPIED') ??
+            mappedList[0];
+          setActiveDriverBookingId((prevId) =>
+            prevId && mappedList.some((b) => b.id === prevId) ? prevId : preferred.id
+          );
+        } else {
+          setActiveDriverBookingId(null);
+        }
+      } catch (err) {
+        setDriverBookingsError(
+          err instanceof ApiError
+            ? err.message
+            : 'Unable to recover your booking history from server.'
+        );
+      } finally {
+        setDriverBookingsLoading(false);
+      }
+    },
+    [driverSession?.token]
+  );
+
+  const selectDriverBooking = useCallback(async (idOrRef: string): Promise<Booking | null> => {
+    try {
+      const dto = await getBookingApi(idOrRef);
+      const mapped = mapBackendBookingToFrontend(dto);
+      setDriverBookings((prev) =>
+        prev.some((b) => b.id === mapped.id)
+          ? prev.map((b) => (b.id === mapped.id ? mapped : b))
+          : [mapped, ...prev]
+      );
+      setActiveDriverBookingId(mapped.id);
+      return mapped;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    registerAuthExpiredHandler((reason) => {
+      clearDriverSession(
+        reason || 'Your driver session has expired. Please sign in again.'
+      );
+    });
+    return () => registerAuthExpiredHandler(null);
+  }, [clearDriverSession]);
+
+  useEffect(() => {
+    if (!driverSession) return;
+    const msRemaining = Date.parse(driverSession.expiresAt) - Date.now();
+    if (!Number.isFinite(msRemaining) || msRemaining <= 0) {
+      clearDriverSession('Your driver session has expired. Please sign in again.');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      clearDriverSession('Your driver session has expired. Please sign in again.');
+    }, Math.min(msRemaining, 2147483647));
+    return () => window.clearTimeout(timer);
+  }, [driverSession, clearDriverSession]);
+
+  useEffect(() => {
+    void syncBackendParkingLots();
+    void syncBackendGhatZones();
+    const socket = io(SOCKET_URL || undefined, {
+      transports: ['websocket', 'polling'],
+      autoConnect: true,
+      auth: driverSession?.token ? { token: driverSession.token } : undefined,
+    });
+    socketRef.current = socket;
+
+    socket.on('lot:updated', () => {
+      void syncBackendParkingLots();
+      void syncBackendGhatZones();
+    });
+
+    const applyRealtimeBookingState = (payload: {
+      bookingRef?: string;
+      status?: Booking['status'];
+      bookingStatus?: Booking['status'];
+      qrStatus?: Booking['qrStatus'];
+    }) => {
+      const ref = payload?.bookingRef;
+      const nextStatus = payload?.status ?? payload?.bookingStatus;
+      if (!ref || !nextStatus) return;
+
+      setDriverBookings((prev) =>
+        prev.map((b) =>
+          b.id === ref
+            ? {
+                ...b,
+                status: nextStatus,
+                qrStatus: payload.qrStatus ?? b.qrStatus,
+              }
+            : b
+        )
+      );
+      setDriverBookingHistory((prev) =>
+        prev.map((h) =>
+          h.bookingRef === ref
+            ? {
+                ...h,
+                status: nextStatus,
+                qrStatus: payload.qrStatus ?? h.qrStatus,
+              }
+            : h
+        )
+      );
+      updateState((prev) => ({
+        ...prev,
+        bookings: prev.bookings.map((b) =>
+          b.id === ref
+            ? {
+                ...b,
+                status: nextStatus,
+                qrStatus: payload.qrStatus ?? b.qrStatus,
+              }
+            : b
+        ),
+      }));
+    };
+
+    socket.on('booking:updated', applyRealtimeBookingState);
+    socket.on('qr:verified', applyRealtimeBookingState);
+    socket.on('subscription:error', (err: { code?: string; message?: string }) => {
+      if (err?.code === 'TOKEN_EXPIRED' || err?.code === 'INVALID_TOKEN') {
+        clearDriverSession(err.message || 'Your driver session has expired.');
+      }
+    });
+
+    return () => {
+      socket.disconnect();
+      if (socketRef.current === socket) {
+        socketRef.current = null;
+      }
+    };
+  }, [
+    driverSession?.token,
+    syncBackendParkingLots,
+    syncBackendGhatZones,
+    updateState,
+    clearDriverSession,
+  ]);
+
+  // Recover driver bookings and QR passes automatically on page refresh / session restoration
+  useEffect(() => {
+    if (driverSession?.token) {
+      void recoverDriverBookings(1, 10);
+    }
+  }, [driverSession?.token, recoverDriverBookings]);
+
+  const activeDriverBooking = useMemo<Booking | null>(() => {
+    if (driverBookings.length === 0) return null;
+    return (
+      driverBookings.find((b) => b.id === activeDriverBookingId) ?? driverBookings[0] ?? null
+    );
+  }, [driverBookings, activeDriverBookingId]);
+
+  const activeBackendBookingRef = activeDriverBooking?.id ?? null;
+
+  useEffect(() => {
+    if (!driverSession?.token || !activeBackendBookingRef || !socketRef.current) return;
+    socketRef.current.emit('subscribe:booking', { bookingRef: activeBackendBookingRef });
+  }, [driverSession?.token, activeBackendBookingRef]);
+
+  const demoDriverLogin = useCallback(
+    async (mobileNumber: string) => {
+      const auth: DriverAuthSessionResponse = await demoDriverLoginApi({
+        mobileNumber: mobileNumber.trim(),
+        preferredLanguage: state.language,
+      });
+      const nextSession: DriverAuthSession = {
+        token: auth.token,
+        expiresAt: auth.expiresAt,
+        driver: {
+          id: auth.driver.id,
+          mobileNumber: auth.driver.mobileNumber,
+          preferredLanguage: auth.driver.preferredLanguage,
+        },
+      };
+      setDriverAuthSessionToken(nextSession.token);
+      setDriverSession(nextSession);
+      setDriverAuthNotice('');
+      try {
+        localStorage.setItem(DRIVER_AUTH_STORAGE_KEY, JSON.stringify(nextSession));
+      } catch {
+        // ignore storage errors
+      }
+
+      return nextSession;
+    },
+    [state.language]
+  );
+
+  const driverLogout = useCallback(() => {
+    clearDriverSession('');
+  }, [clearDriverSession]);
+
+  const clearDriverAuthNotice = useCallback(() => {
+    setDriverAuthNotice('');
+  }, []);
+
+  const submitDriverRegistration = useCallback(
+    async (input: VehicleRegistrationInput): Promise<PendingDriverAllocation> => {
+      const res = await registerDriverApi({
+        vehicleNumber: input.vehicleNumber.trim().toUpperCase(),
+        vehicleType: input.vehicleType,
+        passengers: Math.max(1, Number(input.passengers) || 1),
+        mobileNumber: input.mobileNumber.trim(),
+        destinationGhat: input.destinationGhat,
+        currentLocation: input.currentLocation,
+        originLat: input.originLat,
+        originLng: input.originLng,
+        preferredLanguage: state.language,
+      });
+
+      const idempotencyKey =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `fg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+      const pending: PendingDriverAllocation = {
+        vehicleId: res.vehicle.id,
+        input: {
+          ...input,
+          vehicleNumber: res.vehicle.vehicleNumber,
+          originLat: res.origin.latitude,
+          originLng: res.origin.longitude,
+        },
+        idempotencyKey,
+      };
+      setPendingAllocation(pending);
+      try {
+        sessionStorage.setItem('flowgate_pending_allocation', JSON.stringify(pending));
+      } catch {
+        // ignore storage errors
+      }
+      return pending;
+    },
+    [state.language]
+  );
+
+  const executePendingAllocation = useCallback(async (): Promise<Booking> => {
+    if (!pendingAllocation) {
+      throw new Error('No pending driver registration found. Please register your vehicle first.');
+    }
+    const dto = await allocateBookingApi({
+      vehicleId: pendingAllocation.vehicleId,
+      passengers: pendingAllocation.input.passengers,
+      destinationGhat: pendingAllocation.input.destinationGhat,
+      currentLocation: pendingAllocation.input.currentLocation,
+      originLat: pendingAllocation.input.originLat,
+      originLng: pendingAllocation.input.originLng,
+      idempotencyKey: pendingAllocation.idempotencyKey,
+    });
+
+    const mapped = mapBackendBookingToFrontend(dto);
+    setDriverBookings((prev) =>
+      prev.some((b) => b.id === mapped.id)
+        ? prev.map((b) => (b.id === mapped.id ? mapped : b))
+        : [mapped, ...prev]
+    );
+    setActiveDriverBookingId(mapped.id);
+    updateState((prev) => {
+      const exists = prev.bookings.some((b) => b.id === mapped.id);
+      const nextBookings = exists
+        ? prev.bookings.map((b) => (b.id === mapped.id ? mapped : b))
+        : [mapped, ...prev.bookings];
+      return {
+        ...prev,
+        bookings: nextBookings,
+        activeBookingId: mapped.id,
+      };
+    });
+    setPendingAllocation(null);
+    try {
+      sessionStorage.removeItem('flowgate_pending_allocation');
+    } catch {
+      // ignore
+    }
+    void syncBackendParkingLots();
+    void syncBackendGhatZones();
+    void recoverDriverBookings(1, 10);
+    return mapped;
+  }, [
+    pendingAllocation,
+    syncBackendParkingLots,
+    syncBackendGhatZones,
+    recoverDriverBookings,
+    updateState,
+  ]);
+
+  const refreshActiveBooking = useCallback(
+    async (idOrRef?: string): Promise<Booking | null> => {
+      const target = idOrRef ?? activeDriverBookingId ?? state.activeBookingId;
+      if (!target) return null;
+      try {
+        const dto = await getBookingApi(target);
+        const mapped = mapBackendBookingToFrontend(dto);
+        setDriverBookings((prev) =>
+          prev.some((b) => b.id === mapped.id)
+            ? prev.map((b) => (b.id === mapped.id ? mapped : b))
+            : [mapped, ...prev]
+        );
+        updateState((prev) => ({
+          ...prev,
+          bookings: prev.bookings.some((b) => b.id === mapped.id)
+            ? prev.bookings.map((b) => (b.id === mapped.id ? mapped : b))
+            : [mapped, ...prev.bookings],
+        }));
+        return mapped;
+      } catch {
+        return null;
+      }
+    },
+    [activeDriverBookingId, state.activeBookingId, updateState]
+  );
+
   const registerVehicleAndAllocate = useCallback(
     (input: VehicleRegistrationInput): Booking => {
       const cleanVeh = input.vehicleNumber.trim().toUpperCase();
@@ -393,20 +1050,47 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const cancelBooking = useCallback(
-    (bookingId: string) => {
+    async (bookingId: string) => {
+      const target =
+        driverBookings.find((b) => b.id === bookingId) ??
+        state.bookings.find((b) => b.id === bookingId);
+      if (target?.isBackendBacked || driverSession?.token) {
+        await cancelBookingApi(target?.backendId ?? bookingId);
+        void syncBackendParkingLots();
+        void syncBackendGhatZones();
+        void recoverDriverBookings(historyPagination?.page ?? 1, historyPagination?.limit ?? 10);
+      }
+
+      setDriverBookings((prev) =>
+        prev.map((b) =>
+          b.id === bookingId || b.backendId === bookingId
+            ? { ...b, status: 'CANCELLED' as const, qrStatus: 'REVOKED' as const }
+            : b
+        )
+      );
+      setDriverBookingHistory((prev) =>
+        prev.map((h) =>
+          h.bookingRef === bookingId || h.id === bookingId
+            ? { ...h, status: 'CANCELLED' as const, qrStatus: 'REVOKED' as const }
+            : h
+        )
+      );
+
       updateState((prev) => {
-        const target = prev.bookings.find((b) => b.id === bookingId);
-        if (!target || target.status !== 'RESERVED') return prev;
+        const prevTarget = prev.bookings.find((b) => b.id === bookingId);
+        if (!prevTarget || prevTarget.status !== 'RESERVED') return prev;
         const nextBookings = prev.bookings.map((b) =>
-          b.id === bookingId ? { ...b, status: 'CANCELLED' as const } : b
+          b.id === bookingId
+            ? { ...b, status: 'CANCELLED' as const, qrStatus: 'REVOKED' as const }
+            : b
         );
         const nextAreas = prev.parkingAreas.map((a) => {
-          if (a.id !== target.parkingAreaId) return a;
+          if (a.id !== prevTarget.parkingAreaId) return a;
           const updated = {
             ...a,
             reserved: Math.max(0, a.reserved - 1),
             slots: a.slots.map((s) =>
-              s.id === target.slotId || s.bookingId === bookingId
+              s.id === prevTarget.slotId || s.bookingId === bookingId
                 ? { ...s, status: 'available' as const, bookingId: undefined }
                 : s
             ),
@@ -420,11 +1104,22 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       });
     },
-    [updateState]
+    [
+      driverBookings,
+      driverSession?.token,
+      historyPagination?.limit,
+      historyPagination?.page,
+      recoverDriverBookings,
+      state.bookings,
+      syncBackendGhatZones,
+      syncBackendParkingLots,
+      updateState,
+    ]
   );
 
   const setActiveBookingId = useCallback(
     (bookingId: string) => {
+      setActiveDriverBookingId(bookingId);
       updateState((prev) => ({ ...prev, activeBookingId: bookingId }));
     },
     [updateState]
@@ -879,9 +1574,31 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     () => ({
       state,
       kpis,
+      pendingAllocation,
+      driverSession,
+      driverAuthNotice,
+      liveGhats,
+      ghatsLoading,
+      ghatsError,
+      driverBookings,
+      activeDriverBooking,
+      driverBookingHistory,
+      historyPagination,
+      driverBookingsLoading,
+      driverBookingsError,
       t,
       setLanguage,
       cycleLanguage,
+      demoDriverLogin,
+      driverLogout,
+      clearDriverAuthNotice,
+      syncBackendGhatZones,
+      recoverDriverBookings,
+      selectDriverBooking,
+      submitDriverRegistration,
+      executePendingAllocation,
+      refreshActiveBooking,
+      syncBackendParkingLots,
       registerVehicleAndAllocate,
       cancelBooking,
       setActiveBookingId,
@@ -906,9 +1623,31 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [
       state,
       kpis,
+      pendingAllocation,
+      driverSession,
+      driverAuthNotice,
+      liveGhats,
+      ghatsLoading,
+      ghatsError,
+      driverBookings,
+      activeDriverBooking,
+      driverBookingHistory,
+      historyPagination,
+      driverBookingsLoading,
+      driverBookingsError,
       t,
       setLanguage,
       cycleLanguage,
+      demoDriverLogin,
+      driverLogout,
+      clearDriverAuthNotice,
+      syncBackendGhatZones,
+      recoverDriverBookings,
+      selectDriverBooking,
+      submitDriverRegistration,
+      executePendingAllocation,
+      refreshActiveBooking,
+      syncBackendParkingLots,
       registerVehicleAndAllocate,
       cancelBooking,
       setActiveBookingId,

@@ -16,41 +16,44 @@ import {
 import { useParking } from '../store/ParkingContext';
 
 export const LandingPage: React.FC = () => {
-  const { state, kpis, t, setLanguage } = useParking();
+  const {
+    state,
+    kpis,
+    liveGhats,
+    ghatsLoading,
+    ghatsError,
+    syncBackendGhatZones,
+    activeDriverBooking,
+    t,
+    setLanguage,
+  } = useParking();
   const navigate = useNavigate();
 
-  const featuredGhats = ['Pushkar Ghat', 'Kotilingala Ghat', 'Gowthami Ghat'].map((ghatName) => {
-    const areas = state.parkingAreas.filter((a) => a.associatedGhat === ghatName);
-    const totalCap = areas.reduce((s, a) => s + a.capacity, 0);
-    const totalFree = areas.reduce(
-      (s, a) => s + Math.max(0, a.capacity - a.occupied - a.reserved - a.disabledCount),
-      0
-    );
-    const shuttle = state.shuttles.find((sh) => sh.ghatName === ghatName);
-    const ghat = state.ghats.find((g) => g.name === ghatName);
-    const minFreq = areas.length ? Math.min(...areas.map((a) => a.shuttleFreqMin)) : 4;
-    const minDist = areas.length ? Math.min(...areas.map((a) => a.distanceKm)) : 1.0;
+  const featuredGhats = liveGhats.slice(0, 3).map((zone) => {
+    const areas = state.parkingAreas.filter((a) => a.associatedGhat === zone.ghatName);
+    const totalCap = zone.totalCapacity;
+    const totalFree = zone.availableSlots;
+    const minFreq =
+      zone.minShuttleFreqMin ??
+      (areas.length ? Math.min(...areas.map((a) => a.shuttleFreqMin)) : 4);
+    const minDist =
+      zone.minDistanceKm ??
+      (areas.length ? Math.min(...areas.map((a) => a.distanceKm)) : 1.0);
     const occPct = totalCap ? Math.round(((totalCap - totalFree) / totalCap) * 100) : 0;
     return {
-      ghatName,
-      displayTitle: ghatName === 'Gowthami Ghat' ? 'Kovvur Gowthami Ghat' : ghatName,
-      zonesLabel:
-        ghatName === 'Pushkar Ghat'
-          ? 'Sector A & B'
-          : ghatName === 'Kotilingala Ghat'
-            ? 'North Grounds P3'
-            : 'West Bank Hub P5',
+      ghatName: zone.ghatName,
+      displayTitle: zone.ghatName === 'Gowthami Ghat' ? 'Kovvur Gowthami Ghat' : zone.ghatName,
+      zonesLabel: zone.associatedParkingNames || zone.location,
       totalFree,
       totalCap,
       minFreq,
       minDist,
       occPct,
-      status: ghat?.crowdStatus ?? 'Smooth',
-      shuttleBuses: shuttle?.availableBuses ?? 20,
+      status: zone.crowdStatus,
     };
   });
 
-  const activeBooking = state.bookings.find((b) => b.id === state.activeBookingId);
+  const activeBooking = activeDriverBooking;
 
   return (
     <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
@@ -353,49 +356,73 @@ export const LandingPage: React.FC = () => {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-lg">
-              {featuredGhats.map((g) => {
-                const isHigh = g.occPct >= 80 || g.status === 'Congested';
-                return (
-                  <button
-                    key={g.ghatName}
-                    type="button"
-                    onClick={() =>
-                      navigate(`/driver/register?ghat=${encodeURIComponent(g.ghatName)}`)
-                    }
-                    className="text-left rounded-lg border border-light-outline-variant p-gutter-lg bg-light-background hover:border-light-primary transition-colors duration-state-change flex flex-col gap-gutter-sm"
-                  >
-                    <div className="flex items-center justify-between w-full">
-                      <h3 className="font-body text-title-md text-light-on-surface">
-                        {g.displayTitle}
-                      </h3>
-                      <span
-                        className={`px-gutter-sm py-gutter-xs rounded-full font-body text-label-md ${
-                          isHigh
-                            ? 'bg-warning-container text-on-warning-container'
-                            : 'bg-success-container text-on-success-container'
-                        }`}
-                      >
-                        {isHigh ? 'Filling Fast' : 'Available'}
-                      </span>
-                    </div>
-                    <p className="font-body text-body-md text-light-on-surface-variant">
-                      Assigned Zone:{' '}
-                      <strong className="text-light-on-surface">{g.zonesLabel}</strong> ({g.minDist} km
-                      walk / shuttle)
-                    </p>
-                    <div className="flex items-center justify-between pt-gutter-sm border-t border-light-outline-variant font-mono text-mono-md tabular-nums w-full">
-                      <span className={isHigh ? 'text-light-tertiary' : 'text-success'}>
-                        {g.totalFree.toLocaleString()} Free
-                      </span>
-                      <span className="text-light-on-surface-variant">
-                        Shuttle: Every {g.minFreq} min
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
+            {ghatsLoading && featuredGhats.length === 0 ? (
+              <div className="rounded-lg border border-light-outline-variant p-gutter-lg text-center font-body text-body-md text-light-on-surface-variant">
+                Loading live ghat parking availability from server...
+              </div>
+            ) : ghatsError && featuredGhats.length === 0 ? (
+              <div
+                role="alert"
+                className="rounded-lg border border-light-error/30 bg-light-error-container text-light-on-error-container p-gutter-lg flex items-center justify-between gap-gutter-md"
+              >
+                <span className="font-body text-body-md">{ghatsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void syncBackendGhatZones()}
+                  className="px-gutter-md py-gutter-xs rounded bg-light-primary text-light-on-primary font-body text-label-md shrink-0"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : featuredGhats.length === 0 ? (
+              <div className="rounded-lg border border-light-outline-variant p-gutter-lg text-center font-body text-body-md text-light-on-surface-variant">
+                No ghat parking zones are currently configured.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-gutter-lg">
+                {featuredGhats.map((g) => {
+                  const isHigh = g.occPct >= 80 || g.status === 'Congested';
+                  return (
+                    <button
+                      key={g.ghatName}
+                      type="button"
+                      onClick={() =>
+                        navigate(`/driver/register?ghat=${encodeURIComponent(g.ghatName)}`)
+                      }
+                      className="text-left rounded-lg border border-light-outline-variant p-gutter-lg bg-light-background hover:border-light-primary transition-colors duration-state-change flex flex-col gap-gutter-sm"
+                    >
+                      <div className="flex items-center justify-between w-full">
+                        <h3 className="font-body text-title-md text-light-on-surface">
+                          {g.displayTitle}
+                        </h3>
+                        <span
+                          className={`px-gutter-sm py-gutter-xs rounded-full font-body text-label-md ${
+                            isHigh
+                              ? 'bg-warning-container text-on-warning-container'
+                              : 'bg-success-container text-on-success-container'
+                          }`}
+                        >
+                          {isHigh ? 'Filling Fast' : 'Available'}
+                        </span>
+                      </div>
+                      <p className="font-body text-body-md text-light-on-surface-variant">
+                        Assigned Zone:{' '}
+                        <strong className="text-light-on-surface">{g.zonesLabel}</strong> ({g.minDist} km
+                        walk / shuttle)
+                      </p>
+                      <div className="flex items-center justify-between pt-gutter-sm border-t border-light-outline-variant font-mono text-mono-md tabular-nums w-full">
+                        <span className={isHigh ? 'text-light-tertiary' : 'text-success'}>
+                          {g.totalFree.toLocaleString()} Free
+                        </span>
+                        <span className="text-light-on-surface-variant">
+                          Shuttle: Every {g.minFreq} min
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </section>
 

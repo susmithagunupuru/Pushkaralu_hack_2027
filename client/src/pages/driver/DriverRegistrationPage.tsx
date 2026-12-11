@@ -1,8 +1,25 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ArrowLeft, ArrowRight, Info, LocateFixed } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
+  Info,
+  KeyRound,
+  LocateFixed,
+  ShieldCheck,
+} from 'lucide-react';
+import { ApiError } from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
 import type { VehicleType } from '../../types/parking';
+
+function normalizeMobileClient(raw: string): string {
+  const digits = raw.replace(/[^\d+]/g, '');
+  if (digits.startsWith('+')) return digits;
+  if (digits.length === 10) return `+91${digits}`;
+  if (digits.startsWith('91') && digits.length === 12) return `+${digits}`;
+  return digits;
+}
 
 const ENTRY_LOCATIONS = [
   'NH-16 Diwancheruvu Junction',
@@ -12,35 +29,82 @@ const ENTRY_LOCATIONS = [
 ];
 
 export const DriverRegistrationPage: React.FC = () => {
-  const { state, t, cycleLanguage, registerVehicleAndAllocate } = useParking();
+  const {
+    state,
+    t,
+    cycleLanguage,
+    driverSession,
+    driverAuthNotice,
+    clearDriverAuthNotice,
+    liveGhats,
+    ghatsLoading,
+    ghatsError,
+    syncBackendGhatZones,
+    demoDriverLogin,
+    driverLogout,
+    submitDriverRegistration,
+  } = useParking();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const initialGhat = searchParams.get('ghat') || 'Pushkar Ghat';
+  const initialGhat = searchParams.get('ghat') || '';
 
   const [vehicleNumber, setVehicleNumber] = useState('AP 39 TR 4821');
   const [vehicleType, setVehicleType] = useState<VehicleType>('Car');
   const [passengers, setPassengers] = useState(4);
-  const [mobileNumber, setMobileNumber] = useState('+91 98480 12345');
-  const [destinationGhat, setDestinationGhat] = useState(
-    state.ghats.some((g) => g.name === initialGhat) ? initialGhat : 'Pushkar Ghat'
+  const [mobileNumber, setMobileNumber] = useState(
+    driverSession?.driver.mobileNumber || '+91 98480 12345'
   );
+  const [destinationGhat, setDestinationGhat] = useState(initialGhat);
   const [currentLocation, setCurrentLocation] = useState('NH-16 Diwancheruvu Junction');
+  const [originCoords, setOriginCoords] = useState<{ lat: number; lng: number } | undefined>(
+    undefined
+  );
   const [locStatus, setLocStatus] = useState('NH-16 Diwancheruvu Junction (Detected)');
   const [locLoading, setLocLoading] = useState(false);
   const [vehicleError, setVehicleError] = useState('');
+  const [serverError, setServerError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const isSessionValidForMobile = useMemo(() => {
+    if (!driverSession?.token) return false;
+    const expiresMs = Date.parse(driverSession.expiresAt);
+    if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) return false;
+    return (
+      normalizeMobileClient(driverSession.driver.mobileNumber) ===
+      normalizeMobileClient(mobileNumber)
+    );
+  }, [driverSession, mobileNumber]);
 
   const langLabel =
     state.language === 'en' ? 'EN' : state.language === 'te' ? 'తెలుగు' : 'हिन्दी';
 
+  useEffect(() => {
+    if (liveGhats.length === 0) return;
+    if (!destinationGhat || !liveGhats.some((g) => g.ghatName === destinationGhat)) {
+      const preferred =
+        initialGhat && liveGhats.some((g) => g.ghatName === initialGhat)
+          ? initialGhat
+          : liveGhats[0].ghatName;
+      setDestinationGhat(preferred);
+    }
+  }, [liveGhats, destinationGhat, initialGhat]);
+
   const ghatPreview = useMemo(() => {
-    const ghat = state.ghats.find((g) => g.name === destinationGhat);
+    const ghat = liveGhats.find((g) => g.ghatName === destinationGhat);
     const areas = state.parkingAreas.filter((a) => a.associatedGhat === destinationGhat);
-    const free = areas.reduce(
+    const areaFree = areas.reduce(
       (sum, a) => sum + Math.max(0, a.capacity - a.occupied - a.reserved - a.disabledCount),
       0
     );
-    return { ghat, free, zones: areas.length };
-  }, [state.ghats, state.parkingAreas, destinationGhat]);
+    return {
+      ghat,
+      free: ghat ? ghat.availableSlots : areaFree,
+      zones: ghat ? ghat.lotCount : areas.length,
+    };
+  }, [liveGhats, state.parkingAreas, destinationGhat]);
 
   const handleRefreshGps = () => {
     setLocLoading(true);
@@ -48,14 +112,16 @@ export const DriverRegistrationPage: React.FC = () => {
     if (navigator.geolocation) {
       navigator.geolocation.getCurrentPosition(
         (pos) => {
-          const lat = pos.coords.latitude.toFixed(4);
-          const lon = pos.coords.longitude.toFixed(4);
-          setCurrentLocation(`GPS (${lat}, ${lon})`);
-          setLocStatus(`GPS Locked (${lat}, ${lon})`);
+          const lat = pos.coords.latitude;
+          const lon = pos.coords.longitude;
+          setOriginCoords({ lat, lng: lon });
+          setCurrentLocation(`GPS (${lat.toFixed(4)}, ${lon.toFixed(4)})`);
+          setLocStatus(`GPS Locked (${lat.toFixed(4)}, ${lon.toFixed(4)})`);
           setLocLoading(false);
         },
         () => {
           setTimeout(() => {
+            setOriginCoords(undefined);
             setLocStatus(`${currentLocation} (GPS Locked)`);
             setLocLoading(false);
           }, 450);
@@ -64,29 +130,76 @@ export const DriverRegistrationPage: React.FC = () => {
       );
     } else {
       setTimeout(() => {
+        setOriginCoords(undefined);
         setLocStatus(`${currentLocation} (GPS Locked)`);
         setLocLoading(false);
       }, 450);
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleDemoSignIn = async () => {
+    setAuthError('');
+    clearDriverAuthNotice();
+    setAuthBusy(true);
+    try {
+      await demoDriverLogin(mobileNumber);
+      setServerError('');
+    } catch (err) {
+      setAuthError(
+        err instanceof ApiError
+          ? err.message
+          : 'Unable to sign in with demo mode. Please check backend connectivity.'
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = vehicleNumber.trim().toUpperCase();
     if (cleaned.length < 5) {
       setVehicleError('Please enter a valid registration number (e.g. AP 39 TR 4821).');
       return;
     }
+    if (!destinationGhat) {
+      setServerError('Destination ghat list is not loaded yet. Please wait or retry.');
+      return;
+    }
     setVehicleError('');
-    registerVehicleAndAllocate({
-      vehicleNumber: cleaned,
-      vehicleType,
-      passengers: Number(passengers) || 1,
-      mobileNumber,
-      destinationGhat,
-      currentLocation,
-    });
-    navigate('/driver/finding');
+    setServerError('');
+    setAuthError('');
+    setSubmitting(true);
+
+    try {
+      if (!isSessionValidForMobile) {
+        await demoDriverLogin(mobileNumber);
+      }
+      await submitDriverRegistration({
+        vehicleNumber: cleaned,
+        vehicleType,
+        passengers: Number(passengers) || 1,
+        mobileNumber,
+        destinationGhat,
+        currentLocation,
+        originLat: originCoords?.lat,
+        originLng: originCoords?.lng,
+      });
+      navigate('/driver/finding');
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.code === 'VALIDATION_ERROR' && Array.isArray(err.details)) {
+          const firstMsg = (err.details as Array<{ message?: string }>)[0]?.message;
+          setServerError(firstMsg || err.message);
+        } else {
+          setServerError(err.message);
+        }
+      } else {
+        setServerError('Unable to complete registration. Please try again.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -133,6 +246,39 @@ export const DriverRegistrationPage: React.FC = () => {
             digital QR pass.
           </p>
         </div>
+
+        {driverAuthNotice && (
+          <div
+            role="status"
+            className="rounded-lg bg-warning-container text-on-warning-container border border-warning/30 p-gutter-md flex items-start justify-between gap-gutter-sm"
+          >
+            <p className="font-body text-label-md">{driverAuthNotice}</p>
+            <button
+              type="button"
+              onClick={clearDriverAuthNotice}
+              className="font-body text-label-sm underline shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {serverError && (
+          <div
+            role="alert"
+            className="rounded-lg bg-light-error-container text-light-on-error-container border border-light-error/30 p-gutter-md flex items-start gap-gutter-sm"
+          >
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="flex flex-col gap-gutter-xs">
+              <p className="font-body text-label-lg">{serverError}</p>
+              {serverError.includes('already has an active') && (
+                <Link to="/driver/dashboard" className="font-body text-label-md underline">
+                  Go to My Active Pass
+                </Link>
+              )}
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-gutter-md">
           {/* Vehicle Registration Number */}
@@ -192,11 +338,59 @@ export const DriverRegistrationPage: React.FC = () => {
                 type="tel"
                 required
                 value={mobileNumber}
-                onChange={(e) => setMobileNumber(e.target.value)}
+                onChange={(e) => {
+                  setMobileNumber(e.target.value);
+                  setAuthError('');
+                }}
                 placeholder="+91 98480 12345"
                 className="w-full min-h-[48px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-body-lg text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
               />
             </label>
+          </div>
+
+          {/* Demo-Mode Driver Session Bar (Hackathon Demonstration Only) */}
+          <div className="rounded-lg border border-light-outline-variant bg-light-surface-container-lowest p-gutter-md flex flex-col gap-gutter-xs">
+            {isSessionValidForMobile ? (
+              <div className="flex items-center justify-between gap-gutter-sm">
+                <span className="inline-flex items-center gap-gutter-xs font-body text-label-md text-success">
+                  <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Demo session active ({driverSession?.driver.mobileNumber})</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    driverLogout();
+                    setAuthError('');
+                  }}
+                  className="font-body text-label-sm text-light-primary underline shrink-0"
+                >
+                  Switch / Sign out
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center justify-between gap-gutter-sm">
+                  <span className="inline-flex items-center gap-gutter-xs font-body text-label-md text-light-on-surface">
+                    <KeyRound className="w-4 h-4 text-light-primary shrink-0" aria-hidden="true" />
+                    <span>Demo Driver Sign-In (Hackathon Mode)</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={authBusy || mobileNumber.replace(/\D/g, '').length < 10}
+                    onClick={handleDemoSignIn}
+                    className="px-gutter-md py-gutter-xs rounded border border-light-outline-variant bg-light-surface-container-low font-body text-label-md text-light-primary hover:bg-light-surface-container disabled:opacity-60 shrink-0"
+                  >
+                    {authBusy ? 'Signing in...' : 'Sign In (Demo)'}
+                  </button>
+                </div>
+                <p className="font-body text-label-sm text-light-on-surface-variant">
+                  For hackathon demonstration only — issues a signed driver session without SMS.
+                </p>
+                {authError && (
+                  <p className="font-body text-label-sm text-light-error">{authError}</p>
+                )}
+              </>
+            )}
           </div>
 
           {/* Destination Ghat */}
@@ -205,25 +399,48 @@ export const DriverRegistrationPage: React.FC = () => {
               <span className="font-body text-label-lg text-light-on-surface">Destination Ghat</span>
               <select
                 required
+                disabled={ghatsLoading || liveGhats.length === 0}
                 value={destinationGhat}
                 onChange={(e) => setDestinationGhat(e.target.value)}
-                className="w-full min-h-[48px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-body-lg text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
+                className="w-full min-h-[48px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-body-lg text-light-on-surface disabled:opacity-60 focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
               >
-                <option value="Pushkar Ghat">Pushkar Ghat (Rajahmundry)</option>
-                <option value="Kotilingala Ghat">Kotilingala Ghat</option>
-                <option value="Saraswati Ghat">Saraswati Ghat</option>
-                <option value="Gowthami Ghat">Gowthami Ghat (Kovvur)</option>
-                <option value="Markandeya Ghat">Markandeya Ghat</option>
+                {ghatsLoading && liveGhats.length === 0 ? (
+                  <option value="">Loading live ghat zones...</option>
+                ) : liveGhats.length === 0 ? (
+                  <option value="">No destination ghats available</option>
+                ) : (
+                  liveGhats.map((zone) => (
+                    <option key={zone.id} value={zone.ghatName}>
+                      {zone.ghatName} ({zone.location})
+                    </option>
+                  ))
+                )}
               </select>
             </label>
-            <div className="flex items-center justify-between px-gutter-sm py-gutter-xs rounded bg-light-surface-container-low text-label-sm">
-              <span className="text-light-on-surface-variant">
-                Live availability near {destinationGhat}:
-              </span>
-              <span className="font-mono text-success tabular-nums">
-                {ghatPreview.free.toLocaleString()} slots ({ghatPreview.ghat?.crowdStatus ?? 'Smooth'})
-              </span>
-            </div>
+            {ghatsError ? (
+              <div className="flex items-center justify-between px-gutter-sm py-gutter-xs rounded bg-light-error-container text-light-on-error-container text-label-sm">
+                <span>{ghatsError}</span>
+                <button
+                  type="button"
+                  onClick={() => void syncBackendGhatZones()}
+                  className="underline font-semibold shrink-0 ml-2"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between px-gutter-sm py-gutter-xs rounded bg-light-surface-container-low text-label-sm">
+                <span className="text-light-on-surface-variant">
+                  {ghatsLoading && liveGhats.length === 0
+                    ? 'Fetching live ghat availability...'
+                    : `Live availability near ${destinationGhat || 'selected ghat'}:`}
+                </span>
+                <span className="font-mono text-success tabular-nums">
+                  {ghatPreview.free.toLocaleString()} slots (
+                  {ghatPreview.ghat?.crowdStatus ?? 'Checking'})
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Current Location Permission */}
@@ -256,6 +473,7 @@ export const DriverRegistrationPage: React.FC = () => {
               aria-label="Highway Entry Point"
               value={ENTRY_LOCATIONS.includes(currentLocation) ? currentLocation : ENTRY_LOCATIONS[0]}
               onChange={(e) => {
+                setOriginCoords(undefined);
                 setCurrentLocation(e.target.value);
                 setLocStatus(`${e.target.value} (Selected)`);
               }}
@@ -273,9 +491,12 @@ export const DriverRegistrationPage: React.FC = () => {
           <div className="pt-gutter-sm">
             <button
               type="submit"
-              className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary hover:opacity-90 transition-opacity duration-state-change shadow-sm"
+              disabled={submitting}
+              className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary hover:opacity-90 disabled:opacity-60 transition-opacity duration-state-change shadow-sm"
             >
-              <span className="font-body text-label-lg">{t('reg_btn')}</span>
+              <span className="font-body text-label-lg">
+                {submitting ? 'Registering Vehicle...' : t('reg_btn')}
+              </span>
               <ArrowRight className="w-5 h-5" aria-hidden="true" />
             </button>
           </div>

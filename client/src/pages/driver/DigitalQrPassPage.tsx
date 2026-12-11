@@ -1,24 +1,90 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, Download, Info, Navigation } from 'lucide-react';
 import QRCode from 'qrcode';
+import { getBookingQrApi } from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
 import { QrCodeSvg } from '../../components/QrCodeSvg';
 
 export const DigitalQrPassPage: React.FC = () => {
-  const { state } = useParking();
-  const booking =
-    state.bookings.find((b) => b.id === state.activeBookingId) ?? state.bookings[0];
+  const {
+    state,
+    activeDriverBooking,
+    driverBookingsLoading,
+    driverSession,
+    refreshActiveBooking,
+  } = useParking();
+  const booking = activeDriverBooking;
   const area = state.parkingAreas.find((a) => a.id === booking?.parkingAreaId);
   const [toastMsg, setToastMsg] = useState('');
+  const [liveToken, setLiveToken] = useState<string | undefined>(booking?.qrSignedToken);
+  const [liveQrStatus, setLiveQrStatus] = useState<string | undefined>(booking?.qrStatus);
+  const [qrFetchError, setQrFetchError] = useState('');
 
-  const qrPayload = JSON.stringify({
-    id: booking.id,
-    veh: booking.vehicleNumber,
-    slot: booking.slotId,
-    zone: booking.parkingAreaId,
-    ghat: booking.destinationGhat,
-  });
+  useEffect(() => {
+    setLiveToken(booking?.qrSignedToken);
+    setLiveQrStatus(booking?.qrStatus);
+    setQrFetchError('');
+    if (!booking?.isBackendBacked || !driverSession?.token) return;
+
+    void refreshActiveBooking(booking.id);
+    getBookingQrApi(booking.backendId ?? booking.id)
+      .then((qr) => {
+        setLiveToken(qr.signedToken);
+        setLiveQrStatus(qr.qrStatus);
+      })
+      .catch(() => {
+        if (!booking.qrSignedToken) {
+          setQrFetchError('Unable to load signed QR pass from server.');
+        }
+      });
+  }, [
+    booking?.id,
+    booking?.backendId,
+    booking?.isBackendBacked,
+    booking?.qrSignedToken,
+    booking?.qrStatus,
+    driverSession?.token,
+    refreshActiveBooking,
+  ]);
+
+  if (!booking) {
+    return (
+      <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
+        <header className="bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between">
+          <Link
+            to="/driver/dashboard"
+            aria-label="Driver Dashboard"
+            className="w-10 h-10 rounded-full flex items-center justify-center text-light-primary hover:bg-light-surface-container-low"
+          >
+            <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+          </Link>
+          <span className="font-headline text-title-md text-light-primary">
+            Digital QR Parking Pass
+          </span>
+          <Link to="/driver/dashboard" className="font-body text-label-md text-light-secondary">
+            Home
+          </Link>
+        </header>
+        <main className="flex-1 px-gutter-md py-gutter-xl max-w-md w-full mx-auto flex flex-col items-center justify-center text-center gap-gutter-md">
+          <p className="font-body text-body-md text-light-on-surface-variant">
+            {driverBookingsLoading
+              ? 'Recovering your signed QR pass...'
+              : 'No active parking pass found for your driver session.'}
+          </p>
+          <Link
+            to="/driver/dashboard"
+            className="inline-flex items-center justify-center min-h-[44px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg"
+          >
+            Back to Driver Dashboard
+          </Link>
+        </main>
+      </div>
+    );
+  }
+
+  // Never include personal driver details (mobile number, etc.) inside QR payload.
+  const qrPayload = liveToken ?? '';
 
   const statusPillClass =
     booking.status === 'OCCUPIED'
@@ -146,13 +212,24 @@ export const DigitalQrPassPage: React.FC = () => {
 
           {/* Large Prominent Scannable QR Code */}
           <div className="p-gutter-lg flex flex-col items-center border-b border-dashed border-light-outline-variant bg-light-surface-container-lowest">
-            <div className="p-gutter-md rounded-lg border-2 border-light-primary bg-light-surface-bright">
-              <QrCodeSvg value={qrPayload} size={180} />
-            </div>
+            {qrPayload ? (
+              <div className="p-gutter-md rounded-lg border-2 border-light-primary bg-light-surface-bright">
+                <QrCodeSvg value={qrPayload} size={180} />
+              </div>
+            ) : (
+              <div className="p-gutter-md rounded-lg border border-light-outline-variant bg-light-surface-container-low text-center font-body text-label-md text-light-error">
+                {qrFetchError || 'Loading signed QR token...'}
+              </div>
+            )}
             <p className="font-mono text-mono-lg text-light-primary mt-gutter-md">{booking.id}</p>
             <p className="font-body text-label-md text-light-on-surface-variant text-center">
               Show this QR code to parking staff at {booking.gateName}
             </p>
+            {liveQrStatus && (
+              <span className="mt-gutter-xs px-gutter-sm py-0.5 rounded-full bg-light-surface-container-low font-mono text-label-sm text-light-secondary">
+                QR Token: {liveQrStatus}
+              </span>
+            )}
           </div>
 
           {/* Pass Details Grid */}

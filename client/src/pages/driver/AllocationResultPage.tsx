@@ -1,16 +1,62 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Navigation, QrCode, ShieldCheck } from 'lucide-react';
 import { useParking } from '../../store/ParkingContext';
 
 export const AllocationResultPage: React.FC = () => {
-  const { state } = useParking();
-  const booking =
-    state.bookings.find((b) => b.id === state.activeBookingId) ?? state.bookings[0];
+  const {
+    state,
+    activeDriverBooking,
+    driverBookingsLoading,
+    driverSession,
+    refreshActiveBooking,
+  } = useParking();
+  const booking = activeDriverBooking;
   const area = state.parkingAreas.find((a) => a.id === booking?.parkingAreaId);
   const freeSlots = area
     ? Math.max(0, area.capacity - area.occupied - area.reserved - area.disabledCount)
-    : 340;
+    : 0;
+
+  useEffect(() => {
+    if (booking?.isBackendBacked && driverSession?.token) {
+      void refreshActiveBooking(booking.id);
+    }
+  }, [booking?.id, booking?.isBackendBacked, driverSession?.token, refreshActiveBooking]);
+
+  if (!booking) {
+    return (
+      <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
+        <header className="bg-light-surface-container-lowest border-b border-light-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between">
+          <Link
+            to="/driver/dashboard"
+            aria-label="Back"
+            className="w-10 h-10 rounded-full flex items-center justify-center text-light-primary hover:bg-light-surface-container-low"
+          >
+            <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+          </Link>
+          <span className="font-headline text-title-md text-light-primary">
+            Allocation Confirmed
+          </span>
+          <Link to="/driver/dashboard" className="font-body text-label-md text-light-secondary">
+            Dashboard
+          </Link>
+        </header>
+        <main className="flex-1 px-gutter-md py-gutter-xl max-w-md w-full mx-auto flex flex-col items-center justify-center text-center gap-gutter-md">
+          <p className="font-body text-body-md text-light-on-surface-variant">
+            {driverBookingsLoading
+              ? 'Recovering your allocated parking slot...'
+              : 'No active parking allocation found for your account.'}
+          </p>
+          <Link
+            to={driverSession ? '/driver/register' : '/driver/dashboard'}
+            className="inline-flex items-center justify-center min-h-[44px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg"
+          >
+            {driverSession ? 'Book Parking Slot' : 'Sign In / Recover Pass'}
+          </Link>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
@@ -57,7 +103,7 @@ export const AllocationResultPage: React.FC = () => {
           <div className="flex items-start justify-between gap-gutter-sm pb-gutter-md border-b border-light-outline-variant">
             <div>
               <span className="font-body text-label-md text-light-on-surface-variant uppercase tracking-wider">
-                Assigned Parking Area
+                {booking.parkingZoneName ?? 'Assigned Parking Area'}
               </span>
               <h2 className="font-headline text-headline-sm text-light-primary mt-gutter-xs">
                 {booking.parkingAreaName}
@@ -80,10 +126,12 @@ export const AllocationResultPage: React.FC = () => {
             </div>
             <div className="flex flex-col gap-gutter-xs">
               <dt className="font-body text-label-md text-light-on-surface-variant">
-                Distance to Ghat
+                Route / Ghat Distance
               </dt>
               <dd className="font-body text-title-md text-light-on-surface tabular-nums">
-                {booking.distanceToGhatKm} km (Shuttle)
+                {typeof booking.routeDistanceKm === 'number'
+                  ? `${booking.routeDistanceKm} km drive`
+                  : `${booking.distanceToGhatKm} km (Shuttle)`}
               </dd>
             </div>
             <div className="flex flex-col gap-gutter-xs">
@@ -91,7 +139,9 @@ export const AllocationResultPage: React.FC = () => {
                 Est. Travel Time
               </dt>
               <dd className="font-body text-title-md text-light-secondary tabular-nums">
-                {booking.estTravelMin} mins
+                {booking.routeAvailable && typeof booking.estTravelMin === 'number'
+                  ? `${booking.estTravelMin} mins`
+                  : 'ETA unavailable'}
               </dd>
             </div>
             <div className="flex flex-col gap-gutter-xs">
