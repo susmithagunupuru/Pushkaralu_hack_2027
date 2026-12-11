@@ -21,6 +21,10 @@ import {
   getBookingQrHandler,
   verifyQrHandler,
 } from '../controllers/qrController.js';
+import {
+  getStaffMeHandler,
+  staffLoginHandler,
+} from '../controllers/staffController.js';
 import { authenticateJwt, requireRoles } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
 import {
@@ -29,6 +33,7 @@ import {
   registerDriverSchema,
   verifyQrSchema,
 } from '../validators/driverValidators.js';
+import { staffLoginSchema } from '../validators/staffValidators.js';
 
 export const v1Router = Router();
 
@@ -99,6 +104,19 @@ v1Router.post(
   authenticateJwt,
   requireRoles('DRIVER'),
   cancelBookingHandler
+);
+
+// Gate Operator / Staff Authentication & Profile endpoints
+v1Router.post(
+  '/staff/auth/login',
+  validateBody(staffLoginSchema),
+  staffLoginHandler
+);
+v1Router.get(
+  '/staff/me',
+  authenticateJwt,
+  requireRoles('GATE_OPERATOR'),
+  getStaffMeHandler
 );
 
 // QR Gate Verification endpoint (Protected: Gate Operators only)

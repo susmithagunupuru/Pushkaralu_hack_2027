@@ -32,6 +32,7 @@ export type UserRole = 'DRIVER' | 'GATE_OPERATOR' | 'ADMIN';
 
 export interface OperatorGateAssignment {
   assignedLotCode?: string;
+  assignedLotName?: string;
   assignedZoneCode?: string;
   assignedGateName?: string;
 }
@@ -41,6 +42,8 @@ export interface AuthenticatedUser extends OperatorGateAssignment {
   driverId: string;
   role: UserRole;
   mobileNumber?: string;
+  staffCode?: string;
+  staffName?: string;
 }
 
 export interface OriginLocation {

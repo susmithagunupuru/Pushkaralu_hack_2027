@@ -1,669 +1,512 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Camera, Flashlight, QrCode, Video, VideoOff } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Navigate, useNavigate } from 'react-router-dom';
+import jsQR from 'jsqr';
+import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  LogOut,
+  QrCode,
+  ShieldCheck,
+  Video,
+  VideoOff,
+  XCircle,
+} from 'lucide-react';
+import {
+  ApiError,
+  verifyQrPassApi,
+  type VerifyQrPassResponse,
+} from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
-import type { BookingStatus, SlotStatus } from '../../types/parking';
+
+type ScanMode = 'ENTRY' | 'EXIT';
+
+type ScanOutcome =
+  | {
+      status: 'ENTRY_VERIFIED' | 'EXIT_VERIFIED';
+      data: VerifyQrPassResponse;
+    }
+  | {
+      status: 'REJECTED';
+      code: string;
+      message: string;
+      attemptedMode: ScanMode;
+    };
+
+function createScanIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `gate-${crypto.randomUUID()}`;
+  }
+  return `gate-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 export const StaffDashboardPage: React.FC = () => {
   const {
-    state,
-    toggleStaffOnline,
-    setStaffZone,
-    staffLogout,
-    confirmGateEntry,
-    confirmGateExit,
-    toggleSlotStatus,
+    staffAuthSession,
+    staffAuthChecking,
+    staffSessionLogout,
   } = useParking();
   const navigate = useNavigate();
 
-  const zone =
-    state.parkingAreas.find((a) => a.id === state.staffSession.assignedZoneId) ??
-    state.parkingAreas[0];
-
-  const [flashOn, setFlashOn] = useState(false);
+  const [scanMode, setScanMode] = useState<ScanMode>('ENTRY');
+  const [manualToken, setManualToken] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [outcome, setOutcome] = useState<ScanOutcome | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
-  const [manualQuery, setManualQuery] = useState('');
-  const [selectedBookingId, setSelectedBookingId] = useState<string>(
-    state.activeBookingId || state.bookings[0]?.id || 'GSP-2026-8492'
+  const [cameraError, setCameraError] = useState('');
+  const [networkOnline, setNetworkOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [lookupError, setLookupError] = useState('');
-  const [feedbackMsg, setFeedbackMsg] = useState('');
-  const [confirmModalOpen, setConfirmModalOpen] = useState(false);
-  const [filterType, setFilterType] = useState<'all' | 'Car' | 'Two Wheeler'>('all');
-  const [filterStatus, setFilterStatus] = useState<'all' | SlotStatus>('all');
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const inFlightRef = useRef(false);
+  const lastAutoScannedRef = useRef<{ token: string; mode: ScanMode; at: number } | null>(null);
 
-  const scannedBooking = useMemo(
-    () =>
-      state.bookings.find((b) => b.id === selectedBookingId) ??
-      state.bookings[0],
-    [state.bookings, selectedBookingId]
+  const stopCamera = useCallback(() => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setCameraActive(false);
+  }, []);
+
+  useEffect(() => {
+    const onOnline = () => setNetworkOnline(true);
+    const onOffline = () => setNetworkOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      stopCamera();
+    };
+  }, [stopCamera]);
+
+  const submitQrVerification = useCallback(
+    async (rawToken: string, mode: ScanMode, source: 'camera' | 'manual') => {
+      const trimmedToken = rawToken.trim();
+      if (!trimmedToken || inFlightRef.current || !staffAuthSession) {
+        return;
+      }
+
+      if (trimmedToken.length < 10) {
+        setOutcome({
+          status: 'REJECTED',
+          code: 'QR_INVALID',
+          message: 'QR token is too short or malformed. Scan a valid FlowGate QR pass.',
+          attemptedMode: mode,
+        });
+        return;
+      }
+
+      inFlightRef.current = true;
+      setVerifying(true);
+      if (source === 'camera') {
+        lastAutoScannedRef.current = {
+          token: trimmedToken,
+          mode,
+          at: Date.now(),
+        };
+      }
+
+      try {
+        const result = await verifyQrPassApi({
+          token: trimmedToken,
+          mode,
+          gateName: staffAuthSession.staff.assignedGateName,
+          expectedLotCode: staffAuthSession.staff.assignedLotCode,
+          idempotencyKey: createScanIdempotencyKey(),
+        });
+
+        setOutcome({
+          status: result.action,
+          data: result,
+        });
+        if (source === 'manual') {
+          setManualToken('');
+        }
+      } catch (err) {
+        if (err instanceof ApiError) {
+          setOutcome({
+            status: 'REJECTED',
+            code: err.code,
+            message: err.message,
+            attemptedMode: mode,
+          });
+        } else {
+          setOutcome({
+            status: 'REJECTED',
+            code: 'VERIFICATION_FAILED',
+            message: 'Unable to verify QR pass. Check connection and try again.',
+            attemptedMode: mode,
+          });
+        }
+      } finally {
+        inFlightRef.current = false;
+        setVerifying(false);
+      }
+    },
+    [staffAuthSession]
   );
 
-  const availableSlots = Math.max(
-    0,
-    zone.capacity - zone.occupied - zone.reserved - zone.disabledCount
-  );
+  // Camera frame QR decoder loop (jsQR)
+  useEffect(() => {
+    if (!cameraActive) return;
 
-  const toggleCamera = async () => {
+    const timer = window.setInterval(() => {
+      if (inFlightRef.current) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+
+      let canvas = canvasRef.current;
+      if (!canvas) {
+        canvas = document.createElement('canvas');
+        canvasRef.current = canvas;
+      }
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+        inversionAttempts: 'dontInvert',
+      });
+
+      if (!decoded?.data) return;
+
+      const token = decoded.data.trim();
+      const recent = lastAutoScannedRef.current;
+      if (
+        recent &&
+        recent.token === token &&
+        recent.mode === scanMode &&
+        Date.now() - recent.at < 4000
+      ) {
+        return;
+      }
+
+      void submitQrVerification(token, scanMode, 'camera');
+    }, 200);
+
+    return () => window.clearInterval(timer);
+  }, [cameraActive, scanMode, submitQrVerification]);
+
+  const handleToggleCamera = async () => {
     if (cameraActive) {
-      const stream = videoRef.current?.srcObject as MediaStream | null;
-      stream?.getTracks().forEach((tr) => tr.stop());
-      if (videoRef.current) videoRef.current.srcObject = null;
-      setCameraActive(false);
+      stopCamera();
+      return;
+    }
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Camera API unavailable in this browser. Use manual QR token input below.');
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'environment' },
       });
+      streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => undefined);
       }
       setCameraActive(true);
     } catch {
-      setFeedbackMsg('Camera permission unavailable — using simulated QR scanner & manual lookup.');
+      setCameraError('Camera permission denied or no camera detected. Use manual QR token input.');
+      stopCamera();
     }
   };
 
-  const handleManualLookup = (e: React.FormEvent) => {
+  const handleManualSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const q = manualQuery.trim().toUpperCase();
-    if (!q) return;
-    const match = state.bookings.find(
-      (b) => b.id.toUpperCase() === q || b.vehicleNumber.toUpperCase().includes(q)
+    void submitQrVerification(manualToken, scanMode, 'manual');
+  };
+
+  const handleLogout = () => {
+    stopCamera();
+    staffSessionLogout();
+    navigate('/staff/login', { replace: true });
+  };
+
+  if (!staffAuthSession && !staffAuthChecking) {
+    return <Navigate to="/staff/login" replace />;
+  }
+
+  if (staffAuthChecking || !staffAuthSession) {
+    return (
+      <div className="bg-light-background text-light-on-background font-body min-h-screen flex items-center justify-center p-gutter-md">
+        <p className="font-body text-body-md text-light-on-surface-variant">
+          Verifying gate operator session...
+        </p>
+      </div>
     );
-    if (match) {
-      setSelectedBookingId(match.id);
-      setLookupError('');
-      setFeedbackMsg('');
-    } else {
-      setLookupError(`No pass found matching "${q}". Try GSP-2026-8492 or a registered plate.`);
-    }
-  };
+  }
 
-  const handleSimulateState = (status: BookingStatus) => {
-    const match = state.bookings.find((b) => b.status === status);
-    if (match) {
-      setSelectedBookingId(match.id);
-      setLookupError('');
-      setFeedbackMsg('');
-    } else {
-      setFeedbackMsg(`No active booking currently in ${status} state.`);
-    }
-  };
-
-  const handleConfirmAction = () => {
-    if (!scannedBooking) return;
-    setConfirmModalOpen(false);
-    if (scannedBooking.status === 'RESERVED') {
-      confirmGateEntry(scannedBooking.id);
-      setFeedbackMsg(`Vehicle ${scannedBooking.vehicleNumber} checked into ${scannedBooking.slotId}.`);
-    } else if (scannedBooking.status === 'OCCUPIED') {
-      confirmGateExit(scannedBooking.id);
-      setFeedbackMsg(`Exit recorded for ${scannedBooking.vehicleNumber}. Slot ${scannedBooking.slotId} freed.`);
-    }
-  };
-
-  const filteredSlots = zone.slots.filter((slot) => {
-    const matchT =
-      filterType === 'all' ||
-      (filterType === 'Car'
-        ? slot.vehicleType === 'Car' || slot.vehicleType === 'SUV'
-        : slot.vehicleType === filterType);
-    const matchS = filterStatus === 'all' || slot.status === filterStatus;
-    return matchT && matchS;
-  });
-
-  const statusPillClass = (st: BookingStatus) => {
-    if (st === 'RESERVED') return 'bg-warning-container text-on-warning-container';
-    if (st === 'OCCUPIED') return 'bg-light-error-container text-light-on-error-container';
-    if (st === 'COMPLETED') return 'bg-success-container text-on-success-container';
-    return 'bg-disabled-slot-container text-on-disabled-slot-container';
-  };
-
-  const slotCardClass = (st: SlotStatus) => {
-    if (st === 'available')
-      return 'border-success/40 bg-success-container text-on-success-container';
-    if (st === 'occupied')
-      return 'border-light-error/40 bg-light-error-container text-light-on-error-container';
-    if (st === 'reserved')
-      return 'border-warning/40 bg-warning-container text-on-warning-container';
-    return 'border-disabled-slot/40 bg-disabled-slot-container text-on-disabled-slot-container';
-  };
+  const { staff } = staffAuthSession;
 
   return (
     <div className="bg-light-background text-light-on-background font-body min-h-screen flex flex-col">
-      {/* Top Operational Bar */}
-      <header className="sticky top-0 z-30 bg-light-primary text-light-on-primary px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
-        <div className="flex items-center gap-gutter-md">
-          <div className="w-10 h-10 rounded-md bg-light-secondary text-light-on-secondary flex items-center justify-center shrink-0">
-            <QrCode className="w-5 h-5" aria-hidden="true" />
-          </div>
-          <div>
-            <div className="flex items-center gap-gutter-sm">
-              <select
-                aria-label="Active Parking Zone"
-                value={zone.id}
-                onChange={(e) => setStaffZone(e.target.value)}
-                className="bg-light-primary text-light-on-primary border border-light-primary-container/30 rounded px-2 py-0.5 font-headline text-title-md focus:ring-1 focus:ring-saffron"
-              >
-                {state.parkingAreas.slice(0, 6).map((area) => (
-                  <option key={area.id} value={area.id}>
-                    {area.name} — {area.gateName}
-                  </option>
-                ))}
-              </select>
+      {/* Compact Header: Staff Name, Assigned Gate/Lot, Connection Status, Sign Out */}
+      <header className="sticky top-0 z-30 bg-light-primary text-light-on-primary px-gutter-md py-gutter-sm border-b border-light-primary-container/20">
+        <div className="max-w-2xl mx-auto flex flex-wrap items-center justify-between gap-gutter-sm">
+          <div className="flex items-center gap-gutter-sm min-w-0">
+            <div className="w-10 h-10 rounded-md bg-light-secondary text-light-on-secondary flex items-center justify-center shrink-0">
+              <QrCode className="w-5 h-5" aria-hidden="true" />
             </div>
-            <p className="font-body text-label-md text-light-primary-container mt-0.5">
-              Staff: {state.staffSession.staffName} ({state.staffSession.staffId}) • Shift:{' '}
-              {state.staffSession.shift}
-            </p>
+            <div className="min-w-0">
+              <p className="font-headline text-title-md text-light-on-primary truncate">
+                {staff.name} <span className="font-mono text-label-sm opacity-80">({staff.staffCode})</span>
+              </p>
+              <p className="font-body text-label-md text-light-primary-container truncate">
+                {staff.assignedLotName} ({staff.assignedLotCode}) • {staff.assignedGateName}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="flex items-center gap-gutter-sm">
-          <button
-            type="button"
-            onClick={toggleStaffOnline}
-            className={`inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded-full font-body text-label-md ${
-              state.staffSession.online
-                ? 'bg-success text-on-success'
-                : 'bg-disabled-slot text-light-on-primary'
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-light-surface-bright" />
-            <span>{state.staffSession.online ? 'Online' : 'Offline'}</span>
-          </button>
-
-          {state.adminSession.authenticated && (
-            <Link
-              to="/admin/overview"
-              className="px-gutter-md py-gutter-xs rounded bg-saffron text-on-saffron font-body text-label-md"
+          <div className="flex items-center gap-gutter-xs">
+            <span
+              className={`inline-flex items-center gap-1.5 px-gutter-sm py-1 rounded-full font-body text-label-sm ${
+                networkOnline
+                  ? 'bg-success text-on-success'
+                  : 'bg-light-error text-light-on-error'
+              }`}
             >
-              Admin
-            </Link>
-          )}
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{networkOnline ? 'Authenticated • Online' : 'Offline'}</span>
+            </span>
 
-          <button
-            type="button"
-            onClick={() => {
-              staffLogout();
-              navigate('/staff/login');
-            }}
-            className="px-gutter-md py-gutter-xs rounded bg-light-primary-container/20 font-body text-label-md text-light-on-primary hover:bg-light-primary-container/30"
-          >
-            Sign Out
-          </button>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-gutter-sm rounded bg-light-primary-container/20 font-body text-label-md text-light-on-primary hover:bg-light-primary-container/30"
+            >
+              <LogOut className="w-4 h-4" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-5xl w-full mx-auto px-gutter-lg py-gutter-lg flex flex-col gap-gutter-lg">
-        {/* 6 Statistics Cards */}
+      <main className="flex-1 max-w-2xl w-full mx-auto px-gutter-md py-gutter-md flex flex-col gap-gutter-md">
+        {/* Entry / Exit Scan Mode Toggle */}
         <section
-          aria-label="Zone statistics"
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-gutter-sm"
+          aria-label="Gate scan mode"
+          className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-sm grid grid-cols-2 gap-gutter-sm"
         >
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">Total Slots</span>
-            <p className="font-headline text-headline-md text-light-primary tabular-nums mt-gutter-xs">
-              {zone.capacity}
-            </p>
-          </div>
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">Available</span>
-            <p className="font-headline text-headline-md text-success tabular-nums mt-gutter-xs">
-              {availableSlots}
-            </p>
-          </div>
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">Occupied</span>
-            <p className="font-headline text-headline-md text-light-error tabular-nums mt-gutter-xs">
-              {zone.occupied}
-            </p>
-          </div>
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">Reserved</span>
-            <p className="font-headline text-headline-md text-light-tertiary tabular-nums mt-gutter-xs">
-              {zone.reserved}
-            </p>
-          </div>
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">
-              Entered Today
-            </span>
-            <p className="font-headline text-headline-md text-light-secondary tabular-nums mt-gutter-xs">
-              {zone.enteredToday.toLocaleString()}
-            </p>
-          </div>
-          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md shadow-sm">
-            <span className="font-body text-label-sm text-light-on-surface-variant">
-              Exited Today
-            </span>
-            <p className="font-headline text-headline-md text-light-on-surface tabular-nums mt-gutter-xs">
-              {zone.exitedToday.toLocaleString()}
-            </p>
-          </div>
+          <button
+            type="button"
+            disabled={verifying}
+            onClick={() => {
+              setScanMode('ENTRY');
+              setOutcome(null);
+            }}
+            className={`min-h-[48px] rounded-md font-body text-label-lg border ${
+              scanMode === 'ENTRY'
+                ? 'bg-light-primary text-light-on-primary border-light-primary'
+                : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
+            }`}
+          >
+            Vehicle Entry
+          </button>
+          <button
+            type="button"
+            disabled={verifying}
+            onClick={() => {
+              setScanMode('EXIT');
+              setOutcome(null);
+            }}
+            className={`min-h-[48px] rounded-md font-body text-label-lg border ${
+              scanMode === 'EXIT'
+                ? 'bg-light-secondary text-light-on-secondary border-light-secondary'
+                : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
+            }`}
+          >
+            Vehicle Exit
+          </button>
         </section>
 
-        {/* Main Operational Grid: A. QR Scanner + B. Scan Result */}
-        <section className="grid grid-cols-1 md:grid-cols-2 gap-gutter-lg items-start">
-          {/* A. QR SCANNER */}
-          <article className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-lg shadow-sm flex flex-col gap-gutter-md">
-            <div className="flex items-center justify-between">
-              <h2 className="font-headline text-title-lg text-light-primary flex items-center gap-gutter-sm">
-                <Camera className="w-5 h-5 text-light-secondary" aria-hidden="true" />
-                <span>QR Pass Scanner</span>
-              </h2>
-              <div className="flex items-center gap-gutter-xs">
-                <button
-                  type="button"
-                  onClick={toggleCamera}
-                  aria-label="Toggle live camera"
-                  className={`w-10 h-10 rounded-full border border-light-outline-variant flex items-center justify-center ${
-                    cameraActive
-                      ? 'bg-light-secondary-container text-light-on-secondary-container'
-                      : 'text-light-on-surface hover:bg-light-surface-container-low'
-                  }`}
-                >
-                  {cameraActive ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setFlashOn((f) => !f)}
-                  aria-label="Toggle flashlight"
-                  className={`w-10 h-10 rounded-full border border-light-outline-variant flex items-center justify-center ${
-                    flashOn
-                      ? 'bg-saffron-container text-on-saffron-container'
-                      : 'text-light-on-surface hover:bg-light-surface-container-low'
-                  }`}
-                >
-                  <Flashlight className="w-5 h-5" aria-hidden="true" />
-                </button>
+        {/* QR Verification Outcome Banner */}
+        {outcome && (
+          <section
+            role="status"
+            aria-live="polite"
+            className={`rounded-lg border p-gutter-md flex flex-col gap-gutter-sm ${
+              outcome.status === 'REJECTED'
+                ? 'bg-light-error-container text-light-on-error-container border-light-error'
+                : 'bg-success-container text-on-success-container border-success'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-gutter-sm">
+              <div className="flex items-center gap-gutter-sm">
+                {outcome.status === 'REJECTED' ? (
+                  <XCircle className="w-6 h-6 shrink-0" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-6 h-6 shrink-0" aria-hidden="true" />
+                )}
+                <h2 className="font-headline text-title-lg">
+                  {outcome.status === 'ENTRY_VERIFIED'
+                    ? 'ENTRY VERIFIED'
+                    : outcome.status === 'EXIT_VERIFIED'
+                      ? 'EXIT VERIFIED'
+                      : 'REJECTED'}
+                </h2>
               </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setOutcome(null);
+                  lastAutoScannedRef.current = null;
+                }}
+                className="px-gutter-sm py-1 rounded border border-current font-body text-label-sm"
+              >
+                Clear
+              </button>
             </div>
 
-            {/* Camera Preview Frame */}
-            <div
-              className={`relative rounded-lg min-h-[240px] flex flex-col items-center justify-center p-gutter-lg overflow-hidden ${
-                flashOn ? 'bg-light-primary' : 'bg-light-inverse-surface'
+            {outcome.status === 'REJECTED' ? (
+              <div className="flex flex-col gap-1">
+                <p className="font-mono text-label-md font-semibold">
+                  {outcome.code} ({outcome.attemptedMode})
+                </p>
+                <p className="font-body text-body-md">{outcome.message}</p>
+              </div>
+            ) : (
+              <dl className="grid grid-cols-2 gap-gutter-sm pt-gutter-xs border-t border-current/20">
+                <div>
+                  <dt className="font-body text-label-sm opacity-80">Booking Reference</dt>
+                  <dd className="font-mono text-mono-md font-semibold">
+                    {outcome.data.bookingRef}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-body text-label-sm opacity-80">Vehicle Number</dt>
+                  <dd className="font-mono text-mono-md font-semibold">
+                    {outcome.data.vehicleNumber}
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-body text-label-sm opacity-80">Assigned Lot</dt>
+                  <dd className="font-body text-body-md font-semibold">
+                    {outcome.data.lotName} ({outcome.data.lotCode})
+                  </dd>
+                </div>
+                <div>
+                  <dt className="font-body text-label-sm opacity-80">
+                    {outcome.status === 'EXIT_VERIFIED' ? 'Released Slot' : 'Assigned Slot'}
+                  </dt>
+                  <dd className="font-mono text-mono-md font-semibold">
+                    {outcome.data.slotCode}
+                  </dd>
+                </div>
+              </dl>
+            )}
+          </section>
+        )}
+
+        {/* QR Scanner Card */}
+        <section className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-md">
+          <div className="flex items-center justify-between gap-gutter-sm">
+            <h1 className="font-headline text-title-lg text-light-primary flex items-center gap-gutter-xs">
+              <Camera className="w-5 h-5 text-light-secondary" aria-hidden="true" />
+              <span>QR Pass Scanner ({scanMode})</span>
+            </h1>
+
+            <button
+              type="button"
+              disabled={verifying}
+              onClick={() => void handleToggleCamera()}
+              className={`inline-flex items-center gap-1.5 min-h-[44px] px-gutter-md rounded border font-body text-label-md ${
+                cameraActive
+                  ? 'bg-light-secondary text-light-on-secondary border-light-secondary'
+                  : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
               }`}
             >
-              <video
-                ref={videoRef}
-                autoPlay
-                playsInline
-                muted
-                className={`absolute inset-0 w-full h-full object-cover ${
-                  cameraActive ? 'opacity-100' : 'opacity-0 pointer-events-none'
-                }`}
-              />
-              <div className="w-44 h-44 border-2 border-light-secondary rounded-lg relative flex items-center justify-center z-10">
-                <div className="w-full h-0.5 bg-saffron animate-scan-line" />
-                <span className="absolute -bottom-7 font-body text-label-md text-light-inverse-on-surface whitespace-nowrap">
-                  Align QR pass inside frame
-                </span>
-              </div>
-            </div>
-
-            <p className="font-body text-body-md text-light-on-surface-variant">
-              Hold the driver&apos;s Digital QR Pass 15–20 cm from the camera, select an incoming
-              pass, or enter the Booking ID manually below.
-            </p>
-
-            {/* Manual Booking ID / Plate Lookup */}
-            <form onSubmit={handleManualLookup} className="flex items-center gap-gutter-sm">
-              <input
-                type="text"
-                value={manualQuery}
-                onChange={(e) => setManualQuery(e.target.value)}
-                placeholder="Booking ID or Plate (e.g. GSP-2026-8492)"
-                className="flex-1 min-h-[44px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-mono-md text-light-on-surface"
-              />
-              <button
-                type="submit"
-                className="min-h-[44px] px-gutter-md rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:opacity-90"
-              >
-                Verify
-              </button>
-            </form>
-
-            {lookupError && (
-              <p className="font-body text-label-md text-light-error">{lookupError}</p>
-            )}
-
-            {/* Quick Live Pass Picker & State Simulator */}
-            <div className="flex flex-col gap-gutter-xs pt-gutter-xs border-t border-light-outline-variant">
-              <div className="flex flex-wrap items-center gap-gutter-xs">
-                <span className="font-body text-label-sm text-light-on-surface-variant mr-gutter-xs">
-                  Simulate Scan:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateState('RESERVED')}
-                  className="px-gutter-sm py-gutter-xs rounded bg-warning-container text-on-warning-container font-body text-label-sm"
-                >
-                  RESERVED
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateState('OCCUPIED')}
-                  className="px-gutter-sm py-gutter-xs rounded bg-light-error-container text-light-on-error-container font-body text-label-sm"
-                >
-                  OCCUPIED
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSimulateState('COMPLETED')}
-                  className="px-gutter-sm py-gutter-xs rounded bg-success-container text-on-success-container font-body text-label-sm"
-                >
-                  COMPLETED
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-gutter-xs mt-1">
-                <span className="font-body text-label-sm text-light-on-surface-variant">
-                  Live Queue:
-                </span>
-                {state.bookings.slice(0, 4).map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedBookingId(b.id);
-                      setFeedbackMsg('');
-                      setLookupError('');
-                    }}
-                    className={`px-2 py-0.5 rounded font-mono text-label-sm border ${
-                      scannedBooking?.id === b.id
-                        ? 'bg-light-primary text-light-on-primary border-light-primary'
-                        : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
-                    }`}
-                  >
-                    {b.vehicleNumber}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </article>
-
-          {/* B. SCAN RESULT */}
-          <article className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-lg shadow-sm flex flex-col gap-gutter-md">
-            <div className="flex items-center justify-between pb-gutter-sm border-b border-light-outline-variant">
-              <h2 className="font-headline text-title-lg text-light-primary">Scan Result</h2>
-              <span
-                className={`px-gutter-sm py-gutter-xs rounded-full font-body text-label-md ${statusPillClass(
-                  scannedBooking.status
-                )}`}
-              >
-                {scannedBooking.status}
-              </span>
-            </div>
-
-            <dl className="grid grid-cols-2 gap-gutter-md">
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">
-                  Vehicle Number
-                </dt>
-                <dd className="font-mono text-mono-lg text-light-primary">
-                  {scannedBooking.vehicleNumber}
-                </dd>
-              </div>
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">Booking ID</dt>
-                <dd className="font-mono text-mono-md text-light-on-surface">
-                  {scannedBooking.id}
-                </dd>
-              </div>
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">
-                  Vehicle Type
-                </dt>
-                <dd className="font-body text-title-md text-light-on-surface">
-                  {scannedBooking.vehicleType}
-                </dd>
-              </div>
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">Passengers</dt>
-                <dd className="font-body text-title-md text-light-on-surface tabular-nums">
-                  {scannedBooking.passengers} Passengers
-                </dd>
-              </div>
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">
-                  Assigned Slot
-                </dt>
-                <dd className="font-mono text-mono-lg text-light-secondary">
-                  {scannedBooking.slotId}
-                </dd>
-              </div>
-              <div>
-                <dt className="font-body text-label-sm text-light-on-surface-variant">
-                  Destination Ghat
-                </dt>
-                <dd className="font-body text-title-md text-light-on-surface">
-                  {scannedBooking.destinationGhat}
-                </dd>
-              </div>
-            </dl>
-
-            <div className="pt-gutter-md border-t border-light-outline-variant">
-              {scannedBooking.status === 'RESERVED' && (
-                <button
-                  type="button"
-                  disabled={!state.staffSession.online}
-                  onClick={() => setConfirmModalOpen(true)}
-                  className="w-full min-h-[52px] px-gutter-lg rounded bg-light-secondary text-light-on-secondary font-body text-label-lg hover:opacity-90 disabled:opacity-50 shadow-sm"
-                >
-                  CONFIRM VEHICLE ENTRY
-                </button>
-              )}
-              {scannedBooking.status === 'OCCUPIED' && (
-                <button
-                  type="button"
-                  disabled={!state.staffSession.online}
-                  onClick={() => setConfirmModalOpen(true)}
-                  className="w-full min-h-[52px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:opacity-90 disabled:opacity-50 shadow-sm"
-                >
-                  CONFIRM VEHICLE EXIT
-                </button>
-              )}
-              {(scannedBooking.status === 'COMPLETED' || scannedBooking.status === 'CANCELLED') && (
-                <div className="w-full py-gutter-md rounded bg-success-container text-on-success-container font-body text-title-md text-center">
-                  Parking Session {scannedBooking.status === 'COMPLETED' ? 'Completed' : 'Cancelled'}
-                </div>
-              )}
-            </div>
-
-            {feedbackMsg && (
-              <div className="rounded-md bg-success-container text-on-success-container px-gutter-md py-gutter-sm font-body text-label-md text-center">
-                {feedbackMsg}
-              </div>
-            )}
-          </article>
-        </section>
-
-        {/* C. PARKING SLOT OVERVIEW */}
-        <section className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-lg shadow-sm flex flex-col gap-gutter-md">
-          <div className="flex flex-wrap items-center justify-between gap-gutter-md">
-            <div>
-              <h2 className="font-headline text-title-lg text-light-primary">
-                Parking Slot Overview — {zone.name} (Click slot to toggle status)
-              </h2>
-              <div className="flex flex-wrap items-center gap-gutter-md mt-gutter-xs font-body text-label-sm text-light-on-surface-variant">
-                <span className="inline-flex items-center gap-gutter-xs">
-                  <span className="w-3 h-3 rounded-sm bg-success" /> Available
-                </span>
-                <span className="inline-flex items-center gap-gutter-xs">
-                  <span className="w-3 h-3 rounded-sm bg-light-error" /> Occupied
-                </span>
-                <span className="inline-flex items-center gap-gutter-xs">
-                  <span className="w-3 h-3 rounded-sm bg-warning" /> Reserved
-                </span>
-                <span className="inline-flex items-center gap-gutter-xs">
-                  <span className="w-3 h-3 rounded-sm bg-disabled-slot" /> Disabled
-                </span>
-              </div>
-            </div>
-            <div className="flex items-center gap-gutter-sm">
-              <select
-                aria-label="Filter vehicle type"
-                value={filterType}
-                onChange={(e) => setFilterType(e.target.value as typeof filterType)}
-                className="min-h-[40px] px-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-md"
-              >
-                <option value="all">All Vehicles</option>
-                <option value="Car">Car / SUV</option>
-                <option value="Two Wheeler">Two Wheeler</option>
-              </select>
-              <select
-                aria-label="Filter slot status"
-                value={filterStatus}
-                onChange={(e) => setFilterStatus(e.target.value as typeof filterStatus)}
-                className="min-h-[40px] px-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-lowest font-body text-label-md"
-              >
-                <option value="all">All Statuses</option>
-                <option value="available">Available</option>
-                <option value="occupied">Occupied</option>
-                <option value="reserved">Reserved</option>
-                <option value="disabled">Disabled</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-5 sm:grid-cols-10 gap-gutter-sm">
-            {filteredSlots.map((slot) => (
-              <button
-                key={slot.id}
-                type="button"
-                title={`${slot.id} (${slot.vehicleType}) — ${slot.status}`}
-                onClick={() => {
-                  if (slot.bookingId) {
-                    setSelectedBookingId(slot.bookingId);
-                    setFeedbackMsg(`Loaded booking ${slot.bookingId} from slot ${slot.code}.`);
-                  } else {
-                    toggleSlotStatus(zone.id, slot.id);
-                  }
-                }}
-                className={`p-gutter-sm rounded border text-center font-mono text-mono-md transition-transform hover:scale-105 ${slotCardClass(
-                  slot.status
-                )}`}
-              >
-                {slot.code}
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {/* D. RECENT TRANSACTIONS */}
-        <section className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant shadow-sm overflow-hidden">
-          <div className="px-gutter-lg py-gutter-md border-b border-light-outline-variant flex items-center justify-between">
-            <h2 className="font-headline text-title-lg text-light-primary">
-              Recent Gate Transactions
-            </h2>
-            <span className="font-body text-label-md text-light-secondary">
-              {state.bookings.length} Total Logs
-            </span>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-light-surface-container-low border-b border-light-outline-variant">
-                <tr>
-                  <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                    Vehicle Number
-                  </th>
-                  <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                    Entry Time
-                  </th>
-                  <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                    Exit Time
-                  </th>
-                  <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                    Slot
-                  </th>
-                  <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                    Status
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-light-outline-variant">
-                {state.bookings.map((b) => (
-                  <tr
-                    key={b.id}
-                    onClick={() => setSelectedBookingId(b.id)}
-                    className="cursor-pointer hover:bg-light-surface-container-low/60"
-                  >
-                    <td className="px-gutter-md py-gutter-sm font-mono text-mono-md">
-                      {b.vehicleNumber}
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-body text-body-md tabular-nums">
-                      {b.entryTime ?? '—'}
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-body text-body-md tabular-nums text-light-on-surface-variant">
-                      {b.exitTime ?? '—'}
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-mono text-mono-md">{b.slotId}</td>
-                    <td className="px-gutter-md py-gutter-sm">
-                      <span
-                        className={`px-gutter-sm py-gutter-xs rounded-full font-body text-label-sm ${statusPillClass(
-                          b.status
-                        )}`}
-                      >
-                        {b.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </main>
-
-      {/* Confirmation Dialog Modal */}
-      {confirmModalOpen && scannedBooking && (
-        <div className="fixed inset-0 z-50 bg-light-inverse-surface/60 flex items-center justify-center p-gutter-md">
-          <div className="bg-light-surface-container-lowest rounded-xl border border-light-outline-variant p-gutter-lg max-w-sm w-full shadow-xl flex flex-col gap-gutter-md">
-            <h3 className="font-headline text-title-lg text-light-primary">Confirm Gate Action</h3>
-            <p className="font-body text-body-md text-light-on-surface-variant">
-              {scannedBooking.status === 'RESERVED' ? (
+              {cameraActive ? (
                 <>
-                  Confirm entry for vehicle{' '}
-                  <strong className="font-mono text-light-on-surface">
-                    {scannedBooking.vehicleNumber}
-                  </strong>{' '}
-                  into slot{' '}
-                  <strong className="font-mono text-light-secondary">{scannedBooking.slotId}</strong>?
+                  <VideoOff className="w-4 h-4" aria-hidden="true" />
+                  <span>Stop Camera</span>
                 </>
               ) : (
                 <>
-                  Confirm exit for vehicle{' '}
-                  <strong className="font-mono text-light-on-surface">
-                    {scannedBooking.vehicleNumber}
-                  </strong>{' '}
-                  and free slot{' '}
-                  <strong className="font-mono text-light-secondary">{scannedBooking.slotId}</strong>?
+                  <Video className="w-4 h-4" aria-hidden="true" />
+                  <span>Start Camera</span>
                 </>
               )}
-            </p>
-            <div className="grid grid-cols-2 gap-gutter-sm pt-gutter-sm">
-              <button
-                type="button"
-                onClick={() => setConfirmModalOpen(false)}
-                className="min-h-[44px] rounded border border-light-outline-variant font-body text-label-lg text-light-on-surface"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmAction}
-                className="min-h-[44px] rounded bg-light-primary text-light-on-primary font-body text-label-lg"
-              >
-                Confirm
-              </button>
-            </div>
+            </button>
           </div>
-        </div>
-      )}
+
+          {cameraError && (
+            <div className="rounded bg-warning-container text-on-warning-container px-gutter-sm py-gutter-xs flex items-center gap-gutter-xs">
+              <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <p className="font-body text-label-md">{cameraError}</p>
+            </div>
+          )}
+
+          {/* Camera Viewport */}
+          <div className="relative rounded-lg bg-light-inverse-surface min-h-[220px] flex items-center justify-center overflow-hidden">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+              className={`w-full h-64 object-cover ${cameraActive ? 'block' : 'hidden'}`}
+            />
+            {!cameraActive && (
+              <p className="font-body text-body-md text-light-inverse-on-surface/80 px-gutter-md text-center">
+                Tap &ldquo;Start Camera&rdquo; to scan a driver&apos;s QR pass, or paste the QR
+                token below.
+              </p>
+            )}
+            {verifying && (
+              <div className="absolute inset-0 bg-light-primary/70 flex items-center justify-center">
+                <span className="font-body text-title-md text-light-on-primary">
+                  Verifying {scanMode} pass...
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Manual QR Token Fallback */}
+          <form onSubmit={handleManualSubmit} className="flex flex-col gap-gutter-sm">
+            <label className="flex flex-col gap-gutter-xs">
+              <span className="font-body text-label-md text-light-on-surface">
+                Manual QR Token Fallback
+              </span>
+              <textarea
+                rows={3}
+                value={manualToken}
+                disabled={verifying}
+                onChange={(e) => setManualToken(e.target.value)}
+                placeholder="Paste signed QR token here..."
+                className="w-full p-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-label-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
+              />
+            </label>
+
+            <button
+              type="submit"
+              disabled={verifying || !manualToken.trim()}
+              className="w-full min-h-[48px] px-gutter-md rounded bg-light-primary text-light-on-primary font-body text-label-lg hover:opacity-90 disabled:opacity-50"
+            >
+              {verifying
+                ? `Verifying ${scanMode}...`
+                : scanMode === 'ENTRY'
+                  ? 'Verify Vehicle Entry'
+                  : 'Verify Vehicle Exit'}
+            </button>
+          </form>
+        </section>
+      </main>
     </div>
   );
 };

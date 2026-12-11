@@ -1,8 +1,10 @@
 import 'dotenv/config';
+import bcrypt from 'bcrypt';
 import {
   LotStatus,
   PrismaClient,
   SlotStatus,
+  StaffRole,
   TrafficLevel,
   VehicleType,
 } from '@prisma/client';
@@ -509,6 +511,109 @@ export async function seedDatabase(): Promise<void> {
       });
     }
   }
+
+  await seedStaffAccounts();
+}
+
+let cachedStaffHash: { password: string; hash: string } | null = null;
+
+async function getSeedStaffPasswordHash(): Promise<string> {
+  const defaultPassword =
+    process.env.SEED_STAFF_DEFAULT_PASSWORD?.trim() || 'FlowGateStaff#2027';
+  if (cachedStaffHash && cachedStaffHash.password === defaultPassword) {
+    return cachedStaffHash.hash;
+  }
+  const hash = await bcrypt.hash(defaultPassword, 10);
+  cachedStaffHash = { password: defaultPassword, hash };
+  return hash;
+}
+
+const OPERATOR_NAMES = [
+  'K. Srinivas Rao',
+  'M. Venkata Lakshmi',
+  'R. Satyanarayana',
+  'P. Anjaneyulu',
+  'S. Padmavathi',
+  'V. Narasimha Murthy',
+  'D. Subba Rao',
+  'N. Bhavani Shankar',
+  'G. Rama Krishna',
+  'B. Vijaya Kumari',
+  'T. Rajesh Babu',
+  'K. Suryanarayana',
+];
+
+async function seedStaffAccounts(): Promise<void> {
+  const passwordHash = await getSeedStaffPasswordHash();
+  const lots = await prisma.parkingLot.findMany({
+    orderBy: { code: 'asc' },
+    select: { id: true, code: true, gateName: true },
+  });
+
+  const lotByCode = new Map(lots.map((l) => [l.code, l]));
+
+  for (let i = 0; i < LOTS.length; i += 1) {
+    const lotDef = LOTS[i];
+    const lotRecord = lotByCode.get(lotDef.code);
+    if (!lotRecord) continue;
+
+    const numSuffix = String(i + 1).padStart(2, '0');
+    const codeLower = lotDef.code.toLowerCase();
+    const staffCode = `GSP-STF-${lotDef.code}`;
+    const username = `gate_${codeLower}`;
+    const mobileNumber = `+9198480000${numSuffix}`;
+    const name = OPERATOR_NAMES[i % OPERATOR_NAMES.length];
+
+    await prisma.staff.upsert({
+      where: { username },
+      update: {
+        staffCode,
+        mobileNumber,
+        name,
+        passwordHash,
+        role: StaffRole.GATE_OPERATOR,
+        assignedLotId: lotRecord.id,
+        assignedGateName: lotRecord.gateName,
+        isActive: true,
+      },
+      create: {
+        staffCode,
+        username,
+        mobileNumber,
+        name,
+        passwordHash,
+        role: StaffRole.GATE_OPERATOR,
+        assignedLotId: lotRecord.id,
+        assignedGateName: lotRecord.gateName,
+        isActive: true,
+      },
+    });
+  }
+
+  await prisma.staff.upsert({
+    where: { username: 'admin_flowgate' },
+    update: {
+      staffCode: 'GSP-ADM-01',
+      mobileNumber: '+919848000099',
+      name: 'Command Control Supervisor',
+      passwordHash,
+      role: StaffRole.ADMIN,
+      assignedLotId: null,
+      assignedGateName: null,
+      isActive: true,
+    },
+    create: {
+      staffCode: 'GSP-ADM-01',
+      username: 'admin_flowgate',
+      mobileNumber: '+919848000099',
+      name: 'Command Control Supervisor',
+      passwordHash,
+      role: StaffRole.ADMIN,
+      assignedLotId: null,
+      assignedGateName: null,
+      isActive: true,
+    },
+  });
 }
 
 const isDirectRun =

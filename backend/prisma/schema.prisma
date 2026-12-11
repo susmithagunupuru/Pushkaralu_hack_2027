@@ -60,6 +60,11 @@ enum GateAction {
   INVALID_REJECTED
 }
 
+enum StaffRole {
+  GATE_OPERATOR
+  ADMIN
+}
+
 model Driver {
   id                String    @id @default(uuid()) @db.Uuid
   mobileNumber      String    @unique @map("mobile_number")
@@ -134,6 +139,7 @@ model ParkingLot {
   zone                   ParkingZone                           @relation(fields: [zoneId], references: [id], onDelete: Cascade)
   slots                  ParkingSlot[]
   bookings               Booking[]
+  staffMembers           Staff[]
 
   @@index([zoneId])
   @@index([associatedGhat])
@@ -238,4 +244,24 @@ model GateLog {
   @@index([qrPassId])
   @@index([scannedAt])
   @@map("gate_logs")
+}
+
+model Staff {
+  id               String      @id @default(uuid()) @db.Uuid
+  staffCode        String      @unique @map("staff_code")
+  username         String      @unique
+  mobileNumber     String      @unique @map("mobile_number")
+  name             String
+  passwordHash     String      @map("password_hash")
+  role             StaffRole   @default(GATE_OPERATOR)
+  assignedLotId    String?     @map("assigned_lot_id") @db.Uuid
+  assignedGateName String?     @map("assigned_gate_name")
+  isActive         Boolean     @default(true) @map("is_active")
+  createdAt        DateTime    @default(now()) @map("created_at")
+  updatedAt        DateTime    @updatedAt @map("updated_at")
+  assignedLot      ParkingLot? @relation(fields: [assignedLotId], references: [id], onDelete: SetNull)
+
+  @@index([assignedLotId])
+  @@index([role])
+  @@map("staff")
 }

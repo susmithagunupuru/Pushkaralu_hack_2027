@@ -1,22 +1,54 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, ScanLine } from 'lucide-react';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { AlertCircle, ArrowRight, ScanLine } from 'lucide-react';
+import { ApiError } from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
 
 export const StaffLoginPage: React.FC = () => {
-  const { state, staffLogin } = useParking();
+  const {
+    staffAuthSession,
+    staffAuthChecking,
+    staffAuthNotice,
+    clearStaffAuthNotice,
+    staffSessionLogin,
+  } = useParking();
   const navigate = useNavigate();
 
-  const [staffId, setStaffId] = useState(state.staffSession.staffId);
-  const [password, setPassword] = useState('••••••••••');
-  const [zoneId, setZoneId] = useState(state.staffSession.assignedZoneId);
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const selectedArea = state.parkingAreas.find((a) => a.id === zoneId) ?? state.parkingAreas[0];
+  if (staffAuthSession && !staffAuthChecking) {
+    return <Navigate to="/staff/dashboard" replace />;
+  }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    staffLogin(staffId, zoneId);
-    navigate('/staff/dashboard');
+    if (submitting) return;
+
+    const trimmedId = identifier.trim();
+    if (!trimmedId || !password) {
+      setErrorMsg('Please enter your username or mobile number and password.');
+      return;
+    }
+
+    setErrorMsg('');
+    clearStaffAuthNotice();
+    setSubmitting(true);
+
+    try {
+      await staffSessionLogin(trimmedId, password);
+      navigate('/staff/dashboard', { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg('Unable to sign in. Please verify the backend server is running.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -26,49 +58,48 @@ export const StaffLoginPage: React.FC = () => {
           <div className="w-14 h-14 rounded-lg bg-light-secondary-container text-light-on-secondary-container flex items-center justify-center">
             <ScanLine className="w-7 h-7" aria-hidden="true" />
           </div>
-          <h1 className="font-headline text-headline-md text-light-primary">Parking Staff Login</h1>
+          <h1 className="font-headline text-headline-md text-light-primary">
+            Gate Operator Login
+          </h1>
           <p className="font-body text-body-md text-light-on-surface-variant">
-            Sign in to manage gate entry, QR verification, and slot occupancy.
+            Sign in with your assigned gate operator credentials to scan QR passes.
           </p>
         </div>
 
-        {/* Assigned Parking Area Indicator */}
-        <div className="rounded-md bg-light-primary-container/50 border border-light-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm">
-          <span className="font-body text-label-md text-light-on-primary-container shrink-0">
-            Assigned Zone
-          </span>
-          <select
-            aria-label="Assigned Zone"
-            value={zoneId}
-            onChange={(e) => setZoneId(e.target.value)}
-            className="bg-transparent border-0 font-body text-label-lg text-light-primary text-right focus:ring-0 py-0 pr-6"
+        {(staffAuthNotice || errorMsg) && (
+          <div
+            role="alert"
+            className="rounded-md bg-light-error-container text-light-on-error-container border border-light-error/30 px-gutter-md py-gutter-sm flex items-start gap-gutter-sm"
           >
-            {state.parkingAreas.slice(0, 6).map((area) => (
-              <option key={area.id} value={area.id}>
-                {area.name}
-              </option>
-            ))}
-          </select>
-        </div>
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="font-body text-label-md">{errorMsg || staffAuthNotice}</p>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-gutter-md">
           <label className="flex flex-col gap-gutter-xs">
-            <span className="font-body text-label-lg text-light-on-surface">Staff ID</span>
+            <span className="font-body text-label-lg text-light-on-surface">
+              Username, Staff ID, or Mobile Number
+            </span>
             <input
               type="text"
               required
-              value={staffId}
-              onChange={(e) => setStaffId(e.target.value)}
-              placeholder="Enter Staff ID"
+              autoComplete="username"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              placeholder="e.g. gate_p1 or +919848000001"
               className="w-full min-h-[48px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-mono-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
             />
           </label>
 
           <label className="flex flex-col gap-gutter-xs">
-            <span className="font-body text-label-lg text-light-on-surface">Password</span>
+            <span className="font-body text-label-lg text-light-on-surface">
+              Password
+            </span>
             <input
               type="password"
               required
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
@@ -78,10 +109,11 @@ export const StaffLoginPage: React.FC = () => {
 
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-secondary text-light-on-secondary hover:opacity-90 transition-opacity duration-state-change shadow-sm mt-gutter-xs"
+            disabled={submitting}
+            className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-secondary text-light-on-secondary hover:opacity-90 disabled:opacity-60 shadow-sm mt-gutter-xs"
           >
             <span className="font-body text-label-lg">
-              Sign In to {selectedArea.gateName}
+              {submitting ? 'Signing In...' : 'Sign In'}
             </span>
             <ArrowRight className="w-4 h-4" aria-hidden="true" />
           </button>

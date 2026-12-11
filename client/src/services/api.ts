@@ -14,6 +14,8 @@ export const SOCKET_URL = (
 
 let driverAuthToken: string | null = null;
 let authExpiredListener: ((reason: string) => void) | null = null;
+let staffAuthToken: string | null = null;
+let staffAuthExpiredListener: ((reason: string) => void) | null = null;
 
 export function setDriverAuthSessionToken(token: string | null): void {
   driverAuthToken = token ? token.trim() : null;
@@ -25,6 +27,20 @@ export function getDriverAuthSessionToken(): string | null {
 
 export function registerAuthExpiredHandler(handler: ((reason: string) => void) | null): void {
   authExpiredListener = handler;
+}
+
+export function setStaffAuthSessionToken(token: string | null): void {
+  staffAuthToken = token ? token.trim() : null;
+}
+
+export function getStaffAuthSessionToken(): string | null {
+  return staffAuthToken;
+}
+
+export function registerStaffAuthExpiredHandler(
+  handler: ((reason: string) => void) | null
+): void {
+  staffAuthExpiredListener = handler;
 }
 
 export class ApiError extends Error {
@@ -43,11 +59,12 @@ export class ApiError extends Error {
 
 interface RequestOptions extends RequestInit {
   requiresDriverAuth?: boolean;
+  requiresStaffAuth?: boolean;
 }
 
 async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
   let response: Response;
-  const { headers: initHeaders, requiresDriverAuth, ...restInit } = init ?? {};
+  const { headers: initHeaders, requiresDriverAuth, requiresStaffAuth, ...restInit } = init ?? {};
 
   const authHeaders: Record<string, string> = {};
   if (requiresDriverAuth) {
@@ -57,6 +74,13 @@ async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
       throw new ApiError(401, 'AUTH_REQUIRED', msg);
     }
     authHeaders.Authorization = `Bearer ${driverAuthToken}`;
+  } else if (requiresStaffAuth) {
+    if (!staffAuthToken) {
+      const msg = 'Gate operator session required. Please sign in to continue.';
+      staffAuthExpiredListener?.(msg);
+      throw new ApiError(401, 'AUTH_REQUIRED', msg);
+    }
+    authHeaders.Authorization = `Bearer ${staffAuthToken}`;
   }
 
   try {
@@ -100,6 +124,13 @@ async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
       (errCode === 'TOKEN_EXPIRED' || errCode === 'INVALID_TOKEN' || errCode === 'AUTH_REQUIRED')
     ) {
       authExpiredListener?.(errMsg);
+    }
+    if (
+      requiresStaffAuth &&
+      response.status === 401 &&
+      (errCode === 'TOKEN_EXPIRED' || errCode === 'INVALID_TOKEN' || errCode === 'AUTH_REQUIRED')
+    ) {
+      staffAuthExpiredListener?.(errMsg);
     }
     throw new ApiError(response.status, errCode, errMsg, body?.details);
   }
@@ -488,4 +519,76 @@ export async function getParkingLotsApi(): Promise<BackendParkingLotDto[]> {
 
 export async function getGhatZonesApi(): Promise<BackendGhatZoneDto[]> {
   return requestJson<BackendGhatZoneDto[]>('/api/v1/parking/ghats');
+}
+
+export interface StaffProfileDto {
+  id: string;
+  staffCode: string;
+  username: string;
+  name: string;
+  mobileNumber: string;
+  role: 'GATE_OPERATOR';
+  assignedLotId: string;
+  assignedLotCode: string;
+  assignedLotName: string;
+  assignedZoneCode: string;
+  assignedZoneName: string;
+  assignedGateName: string;
+}
+
+export interface StaffAuthSessionResponse {
+  token: string;
+  tokenType: 'Bearer';
+  expiresAt: string;
+  staff: StaffProfileDto;
+}
+
+export interface VerifyQrPassResponse {
+  idempotentReplay: boolean;
+  verified: boolean;
+  action: 'ENTRY_VERIFIED' | 'EXIT_VERIFIED';
+  bookingId: string;
+  bookingRef: string;
+  bookingStatus: 'RESERVED' | 'OCCUPIED' | 'COMPLETED' | 'CANCELLED';
+  qrStatus: 'ACTIVE' | 'USED' | 'EXPIRED' | 'REVOKED';
+  vehicleNumber: string;
+  lotCode: string;
+  lotName: string;
+  slotCode: string;
+  gateName: string;
+  operatorId: string;
+  scannedAt: string;
+}
+
+export async function staffLoginApi(payload: {
+  identifier: string;
+  password: string;
+}): Promise<StaffAuthSessionResponse> {
+  return requestJson<StaffAuthSessionResponse>('/api/v1/staff/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getStaffMeApi(): Promise<StaffProfileDto> {
+  return requestJson<StaffProfileDto>('/api/v1/staff/me', {
+    requiresStaffAuth: true,
+  });
+}
+
+export async function verifyQrPassApi(payload: {
+  token: string;
+  mode: 'ENTRY' | 'EXIT';
+  gateName?: string;
+  expectedLotCode?: string;
+  idempotencyKey?: string;
+}): Promise<VerifyQrPassResponse> {
+  return requestJson<VerifyQrPassResponse>('/api/v1/qr/verify', {
+    method: 'POST',
+    requiresStaffAuth: true,
+    headers: payload.idempotencyKey
+      ? { 'Idempotency-Key': payload.idempotencyKey }
+      : undefined,
+    body: JSON.stringify(payload),
+  });
 }

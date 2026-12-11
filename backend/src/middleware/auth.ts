@@ -17,7 +17,10 @@ const authTokenClaimsSchema = z.object({
   sub: z.string().trim().min(1),
   role: z.enum(['DRIVER', 'GATE_OPERATOR', 'ADMIN']),
   mobileNumber: z.string().trim().min(1).optional(),
+  staffCode: z.string().trim().min(1).optional(),
+  staffName: z.string().trim().min(1).optional(),
   assignedLotCode: z.string().trim().min(1).optional(),
+  assignedLotName: z.string().trim().min(1).optional(),
   assignedZoneCode: z.string().trim().min(1).optional(),
   assignedGateName: z.string().trim().min(1).optional(),
 });
@@ -45,7 +48,10 @@ export function verifyAuthJwt(token: string): AuthenticatedUser {
       driverId: parsed.data.sub,
       role: parsed.data.role,
       mobileNumber: parsed.data.mobileNumber,
+      staffCode: parsed.data.staffCode,
+      staffName: parsed.data.staffName,
       assignedLotCode: parsed.data.assignedLotCode,
+      assignedLotName: parsed.data.assignedLotName,
       assignedZoneCode: parsed.data.assignedZoneCode,
       assignedGateName: parsed.data.assignedGateName,
     };
