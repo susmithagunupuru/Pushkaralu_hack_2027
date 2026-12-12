@@ -3,25 +3,37 @@ import { io, type Socket } from 'socket.io-client';
 import { INITIAL_STATE } from '../data/initialState';
 import { TRANSLATIONS } from '../data/i18n';
 import {
+  adminLoginApi,
   allocateBookingApi,
   ApiError,
   cancelBookingApi,
   demoDriverLoginApi,
+  getAdminMeApi,
   getBookingApi,
   getDriverBookingsHistoryApi,
   getDriverMeApi,
   getGhatZonesApi,
   getParkingLotsApi,
+  getStaffMeApi,
+  registerAdminAuthExpiredHandler,
   registerAuthExpiredHandler,
   registerDriverApi,
+  registerStaffAuthExpiredHandler,
+  setAdminAuthSessionToken,
   setDriverAuthSessionToken,
+  setStaffAuthSessionToken,
   SOCKET_URL,
+  staffLoginApi,
+  type AdminAuthSessionResponse,
+  type AdminProfileDto,
   type BackendBookingDto,
   type BackendGhatZoneDto,
   type BackendParkingLotDto,
   type DriverAuthSessionResponse,
   type DriverBookingHistoryItemDto,
   type DriverBookingHistoryResponse,
+  type StaffAuthSessionResponse,
+  type StaffProfileDto,
 } from '../services/api';
 import type {
   Booking,
@@ -35,7 +47,21 @@ import type {
 
 const STORAGE_KEY = 'godavari_smart_parking_state_v1';
 const DRIVER_AUTH_STORAGE_KEY = 'flowgate_driver_auth_v1';
+const STAFF_AUTH_STORAGE_KEY = 'flowgate_staff_auth_v1';
+const ADMIN_AUTH_STORAGE_KEY = 'flowgate_admin_auth_v1';
 const CHANNEL_NAME = 'godavari_smart_parking_sync';
+
+export interface StaffAuthSession {
+  token: string;
+  expiresAt: string;
+  staff: StaffProfileDto;
+}
+
+export interface AdminAuthSession {
+  token: string;
+  expiresAt: string;
+  admin: AdminProfileDto;
+}
 
 export interface DriverAuthSession {
   token: string;
@@ -84,6 +110,12 @@ interface ParkingContextValue {
   pendingAllocation: PendingDriverAllocation | null;
   driverSession: DriverAuthSession | null;
   driverAuthNotice: string;
+  staffAuthSession: StaffAuthSession | null;
+  staffAuthChecking: boolean;
+  staffAuthNotice: string;
+  adminAuthSession: AdminAuthSession | null;
+  adminAuthChecking: boolean;
+  adminAuthNotice: string;
   liveGhats: BackendGhatZoneDto[];
   ghatsLoading: boolean;
   ghatsError: string | null;
@@ -111,6 +143,9 @@ interface ParkingContextValue {
   setActiveBookingId: (bookingId: string) => void;
   staffLogin: (staffId: string, zoneId: string) => void;
   staffLogout: () => void;
+  staffSessionLogin: (identifier: string, password: string) => Promise<StaffAuthSession>;
+  staffSessionLogout: () => void;
+  clearStaffAuthNotice: () => void;
   toggleStaffOnline: () => void;
   setStaffZone: (zoneId: string) => void;
   confirmGateEntry: (bookingId: string) => void;
@@ -118,6 +153,9 @@ interface ParkingContextValue {
   toggleSlotStatus: (areaId: string, slotId: string) => void;
   adminLogin: (adminId: string) => void;
   adminLogout: () => void;
+  adminSessionLogin: (identifier: string, password: string) => Promise<AdminAuthSession>;
+  adminSessionLogout: () => void;
+  clearAdminAuthNotice: () => void;
   upsertParkingArea: (input: {
     id?: string;
     name: string;
@@ -282,13 +320,112 @@ function loadInitialDriverSession(): {
   }
 }
 
+function isStaffSessionValid(session: StaffAuthSession | null): session is StaffAuthSession {
+  if (!session?.token || !session?.expiresAt || session?.staff?.role !== 'GATE_OPERATOR') {
+    return false;
+  }
+  const expiresMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+
+function loadInitialStaffSession(): {
+  session: StaffAuthSession | null;
+  expiredNotice: string;
+} {
+  try {
+    const raw = localStorage.getItem(STAFF_AUTH_STORAGE_KEY);
+    if (!raw) return { session: null, expiredNotice: '' };
+    const parsed = JSON.parse(raw) as StaffAuthSession;
+    if (!isStaffSessionValid(parsed)) {
+      localStorage.removeItem(STAFF_AUTH_STORAGE_KEY);
+      setStaffAuthSessionToken(null);
+      return {
+        session: null,
+        expiredNotice: 'Your staff session has expired. Please sign in again.',
+      };
+    }
+    setStaffAuthSessionToken(parsed.token);
+    return { session: parsed, expiredNotice: '' };
+  } catch {
+    setStaffAuthSessionToken(null);
+    return { session: null, expiredNotice: '' };
+  }
+}
+
+function isAdminSessionValid(session: AdminAuthSession | null): session is AdminAuthSession {
+  if (!session?.token || !session?.expiresAt || session?.admin?.role !== 'ADMIN') {
+    return false;
+  }
+  const expiresMs = Date.parse(session.expiresAt);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now();
+}
+
+function loadInitialAdminSession(): {
+  session: AdminAuthSession | null;
+  expiredNotice: string;
+} {
+  try {
+    const raw = localStorage.getItem(ADMIN_AUTH_STORAGE_KEY);
+    if (!raw) return { session: null, expiredNotice: '' };
+    const parsed = JSON.parse(raw) as AdminAuthSession;
+    if (!isAdminSessionValid(parsed)) {
+      localStorage.removeItem(ADMIN_AUTH_STORAGE_KEY);
+      setAdminAuthSessionToken(null);
+      return {
+        session: null,
+        expiredNotice: 'Your administrator session has expired. Please sign in again.',
+      };
+    }
+    setAdminAuthSessionToken(parsed.token);
+    return { session: parsed, expiredNotice: '' };
+  } catch {
+    setAdminAuthSessionToken(null);
+    return { session: null, expiredNotice: '' };
+  }
+}
+
 export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<ParkingState>(loadInitialState);
+  const initialStaffAuth = useMemo(() => loadInitialStaffSession(), []);
+  const initialAdminAuth = useMemo(() => loadInitialAdminSession(), []);
+  const [state, setState] = useState<ParkingState>(() => {
+    const loaded = loadInitialState();
+    return {
+      ...loaded,
+      staffSession: {
+        ...loaded.staffSession,
+        authenticated: Boolean(initialStaffAuth.session),
+        staffId: initialStaffAuth.session?.staff.staffCode ?? loaded.staffSession.staffId,
+        staffName: initialStaffAuth.session?.staff.name ?? loaded.staffSession.staffName,
+        assignedZoneId:
+          initialStaffAuth.session?.staff.assignedLotCode ?? loaded.staffSession.assignedZoneId,
+      },
+      adminSession: {
+        ...loaded.adminSession,
+        authenticated: Boolean(initialAdminAuth.session),
+        adminId: initialAdminAuth.session?.admin.staffCode ?? loaded.adminSession.adminId,
+        adminName: initialAdminAuth.session?.admin.name ?? loaded.adminSession.adminName,
+      },
+    };
+  });
   const initialAuth = useMemo(() => loadInitialDriverSession(), []);
   const [driverSession, setDriverSession] = useState<DriverAuthSession | null>(
     initialAuth.session
   );
   const [driverAuthNotice, setDriverAuthNotice] = useState<string>(initialAuth.expiredNotice);
+  const [staffAuthSession, setStaffAuthSession] = useState<StaffAuthSession | null>(
+    initialStaffAuth.session
+  );
+  const [staffAuthChecking, setStaffAuthChecking] = useState<boolean>(
+    Boolean(initialStaffAuth.session)
+  );
+  const [staffAuthNotice, setStaffAuthNotice] = useState<string>(initialStaffAuth.expiredNotice);
+  const [adminAuthSession, setAdminAuthSession] = useState<AdminAuthSession | null>(
+    initialAdminAuth.session
+  );
+  const [adminAuthChecking, setAdminAuthChecking] = useState<boolean>(
+    Boolean(initialAdminAuth.session)
+  );
+  const [adminAuthNotice, setAdminAuthNotice] = useState<string>(initialAdminAuth.expiredNotice);
   const [liveGhats, setLiveGhats] = useState<BackendGhatZoneDto[]>([]);
   const [ghatsLoading, setGhatsLoading] = useState<boolean>(true);
   const [ghatsError, setGhatsError] = useState<string | null>(null);
@@ -650,6 +787,191 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
     return () => registerAuthExpiredHandler(null);
   }, [clearDriverSession]);
+
+  const clearStaffSession = useCallback(
+    (notice = '') => {
+      setStaffAuthSessionToken(null);
+      setStaffAuthSession(null);
+      setStaffAuthChecking(false);
+      try {
+        localStorage.removeItem(STAFF_AUTH_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      updateState((prev) => ({
+        ...prev,
+        staffSession: { ...prev.staffSession, authenticated: false },
+      }));
+      if (notice) {
+        setStaffAuthNotice(notice);
+      }
+    },
+    [updateState]
+  );
+
+  useEffect(() => {
+    registerStaffAuthExpiredHandler((reason) => {
+      clearStaffSession(
+        reason || 'Your gate operator session has expired. Please sign in again.'
+      );
+    });
+    return () => registerStaffAuthExpiredHandler(null);
+  }, [clearStaffSession]);
+
+  useEffect(() => {
+    if (!staffAuthSession) {
+      setStaffAuthChecking(false);
+      return;
+    }
+    const msRemaining = Date.parse(staffAuthSession.expiresAt) - Date.now();
+    if (!Number.isFinite(msRemaining) || msRemaining <= 0) {
+      clearStaffSession('Your gate operator session has expired. Please sign in again.');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      clearStaffSession('Your gate operator session has expired. Please sign in again.');
+    }, Math.min(msRemaining, 2147483647));
+    return () => window.clearTimeout(timer);
+  }, [staffAuthSession, clearStaffSession]);
+
+  useEffect(() => {
+    if (!staffAuthSession?.token) {
+      setStaffAuthChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setStaffAuthChecking(true);
+    void getStaffMeApi()
+      .then((profile) => {
+        if (cancelled) return;
+        setStaffAuthSession((prev) => {
+          if (!prev) return prev;
+          const updated: StaffAuthSession = { ...prev, staff: profile };
+          try {
+            localStorage.setItem(STAFF_AUTH_STORAGE_KEY, JSON.stringify(updated));
+          } catch {
+            // ignore storage errors
+          }
+          return updated;
+        });
+        updateState((prev) => ({
+          ...prev,
+          staffSession: {
+            ...prev.staffSession,
+            authenticated: true,
+            staffId: profile.staffCode,
+            staffName: profile.name,
+            assignedZoneId: profile.assignedLotCode,
+          },
+        }));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          clearStaffSession(err.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setStaffAuthChecking(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [staffAuthSession?.token, clearStaffSession, updateState]);
+
+  const clearAdminSession = useCallback(
+    (notice = '') => {
+      setAdminAuthSessionToken(null);
+      setAdminAuthSession(null);
+      setAdminAuthChecking(false);
+      try {
+        localStorage.removeItem(ADMIN_AUTH_STORAGE_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      updateState((prev) => ({
+        ...prev,
+        adminSession: { ...prev.adminSession, authenticated: false },
+      }));
+      if (notice) {
+        setAdminAuthNotice(notice);
+      }
+    },
+    [updateState]
+  );
+
+  useEffect(() => {
+    registerAdminAuthExpiredHandler((reason) => {
+      clearAdminSession(
+        reason || 'Your administrator session has expired. Please sign in again.'
+      );
+    });
+    return () => registerAdminAuthExpiredHandler(null);
+  }, [clearAdminSession]);
+
+  useEffect(() => {
+    if (!adminAuthSession) {
+      setAdminAuthChecking(false);
+      return;
+    }
+    const msRemaining = Date.parse(adminAuthSession.expiresAt) - Date.now();
+    if (!Number.isFinite(msRemaining) || msRemaining <= 0) {
+      clearAdminSession('Your administrator session has expired. Please sign in again.');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      clearAdminSession('Your administrator session has expired. Please sign in again.');
+    }, Math.min(msRemaining, 2147483647));
+    return () => window.clearTimeout(timer);
+  }, [adminAuthSession, clearAdminSession]);
+
+  useEffect(() => {
+    if (!adminAuthSession?.token) {
+      setAdminAuthChecking(false);
+      return;
+    }
+    let cancelled = false;
+    setAdminAuthChecking(true);
+    void getAdminMeApi()
+      .then((profile) => {
+        if (cancelled) return;
+        setAdminAuthSession((prev) => {
+          if (!prev) return prev;
+          const updated: AdminAuthSession = { ...prev, admin: profile };
+          try {
+            localStorage.setItem(ADMIN_AUTH_STORAGE_KEY, JSON.stringify(updated));
+          } catch {
+            // ignore storage errors
+          }
+          return updated;
+        });
+        updateState((prev) => ({
+          ...prev,
+          adminSession: {
+            ...prev.adminSession,
+            authenticated: true,
+            adminId: profile.staffCode,
+            adminName: profile.name,
+          },
+        }));
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          clearAdminSession(err.message);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAdminAuthChecking(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [adminAuthSession?.token, clearAdminSession, updateState]);
 
   useEffect(() => {
     if (!driverSession) return;
@@ -1140,12 +1462,52 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [updateState]
   );
 
+  const staffSessionLogin = useCallback(
+    async (identifier: string, password: string): Promise<StaffAuthSession> => {
+      const auth: StaffAuthSessionResponse = await staffLoginApi({
+        identifier: identifier.trim(),
+        password,
+      });
+      const nextSession: StaffAuthSession = {
+        token: auth.token,
+        expiresAt: auth.expiresAt,
+        staff: auth.staff,
+      };
+      setStaffAuthSessionToken(nextSession.token);
+      setStaffAuthSession(nextSession);
+      setStaffAuthChecking(false);
+      setStaffAuthNotice('');
+      try {
+        localStorage.setItem(STAFF_AUTH_STORAGE_KEY, JSON.stringify(nextSession));
+      } catch {
+        // ignore storage errors
+      }
+      updateState((prev) => ({
+        ...prev,
+        staffSession: {
+          ...prev.staffSession,
+          authenticated: true,
+          staffId: auth.staff.staffCode,
+          staffName: auth.staff.name,
+          assignedZoneId: auth.staff.assignedLotCode,
+        },
+      }));
+      return nextSession;
+    },
+    [updateState]
+  );
+
+  const staffSessionLogout = useCallback(() => {
+    clearStaffSession('');
+  }, [clearStaffSession]);
+
+  const clearStaffAuthNotice = useCallback(() => {
+    setStaffAuthNotice('');
+  }, []);
+
   const staffLogout = useCallback(() => {
-    updateState((prev) => ({
-      ...prev,
-      staffSession: { ...prev.staffSession, authenticated: false },
-    }));
-  }, [updateState]);
+    clearStaffSession('');
+  }, [clearStaffSession]);
 
   const toggleStaffOnline = useCallback(() => {
     updateState((prev) => ({
@@ -1314,12 +1676,51 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [updateState]
   );
 
+  const adminSessionLogin = useCallback(
+    async (identifier: string, password: string): Promise<AdminAuthSession> => {
+      const auth: AdminAuthSessionResponse = await adminLoginApi({
+        identifier: identifier.trim(),
+        password,
+      });
+      const nextSession: AdminAuthSession = {
+        token: auth.token,
+        expiresAt: auth.expiresAt,
+        admin: auth.admin,
+      };
+      setAdminAuthSessionToken(nextSession.token);
+      setAdminAuthSession(nextSession);
+      setAdminAuthChecking(false);
+      setAdminAuthNotice('');
+      try {
+        localStorage.setItem(ADMIN_AUTH_STORAGE_KEY, JSON.stringify(nextSession));
+      } catch {
+        // ignore storage errors
+      }
+      updateState((prev) => ({
+        ...prev,
+        adminSession: {
+          ...prev.adminSession,
+          authenticated: true,
+          adminId: auth.admin.staffCode,
+          adminName: auth.admin.name,
+        },
+      }));
+      return nextSession;
+    },
+    [updateState]
+  );
+
+  const adminSessionLogout = useCallback(() => {
+    clearAdminSession('');
+  }, [clearAdminSession]);
+
+  const clearAdminAuthNotice = useCallback(() => {
+    setAdminAuthNotice('');
+  }, []);
+
   const adminLogout = useCallback(() => {
-    updateState((prev) => ({
-      ...prev,
-      adminSession: { ...prev.adminSession, authenticated: false },
-    }));
-  }, [updateState]);
+    clearAdminSession('');
+  }, [clearAdminSession]);
 
   const upsertParkingArea = useCallback(
     (input: {
@@ -1577,6 +1978,12 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pendingAllocation,
       driverSession,
       driverAuthNotice,
+      staffAuthSession,
+      staffAuthChecking,
+      staffAuthNotice,
+      adminAuthSession,
+      adminAuthChecking,
+      adminAuthNotice,
       liveGhats,
       ghatsLoading,
       ghatsError,
@@ -1604,6 +2011,9 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setActiveBookingId,
       staffLogin,
       staffLogout,
+      staffSessionLogin,
+      staffSessionLogout,
+      clearStaffAuthNotice,
       toggleStaffOnline,
       setStaffZone,
       confirmGateEntry,
@@ -1611,6 +2021,9 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       toggleSlotStatus,
       adminLogin,
       adminLogout,
+      adminSessionLogin,
+      adminSessionLogout,
+      clearAdminAuthNotice,
       upsertParkingArea,
       updateGhatStatus,
       assignShuttleBuses,
@@ -1626,6 +2039,12 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pendingAllocation,
       driverSession,
       driverAuthNotice,
+      staffAuthSession,
+      staffAuthChecking,
+      staffAuthNotice,
+      adminAuthSession,
+      adminAuthChecking,
+      adminAuthNotice,
       liveGhats,
       ghatsLoading,
       ghatsError,
@@ -1653,6 +2072,9 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       setActiveBookingId,
       staffLogin,
       staffLogout,
+      staffSessionLogin,
+      staffSessionLogout,
+      clearStaffAuthNotice,
       toggleStaffOnline,
       setStaffZone,
       confirmGateEntry,
@@ -1660,6 +2082,9 @@ export const ParkingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       toggleSlotStatus,
       adminLogin,
       adminLogout,
+      adminSessionLogin,
+      adminSessionLogout,
+      clearAdminAuthNotice,
       upsertParkingArea,
       updateGhatStatus,
       assignShuttleBuses,

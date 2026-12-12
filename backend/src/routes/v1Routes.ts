@@ -1,5 +1,17 @@
 import { Router } from 'express';
 import {
+  adminLoginHandler,
+  createAdminStaffHandler,
+  getAdminDashboardHandler,
+  getAdminMeHandler,
+  listAdminBookingsHandler,
+  listAdminParkingHandler,
+  listAdminStaffHandler,
+  resetAdminStaffPasswordHandler,
+  updateAdminLotStatusHandler,
+  updateAdminStaffHandler,
+} from '../controllers/adminController.js';
+import {
   allocateBookingHandler,
   cancelBookingHandler,
   getBookingHandler,
@@ -21,6 +33,10 @@ import {
   getBookingQrHandler,
   verifyQrHandler,
 } from '../controllers/qrController.js';
+import {
+  getStaffMeHandler,
+  staffLoginHandler,
+} from '../controllers/staffController.js';
 import { authenticateJwt, requireRoles } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
 import {
@@ -29,6 +45,14 @@ import {
   registerDriverSchema,
   verifyQrSchema,
 } from '../validators/driverValidators.js';
+import { staffLoginSchema } from '../validators/staffValidators.js';
+import {
+  adminLoginSchema,
+  createStaffSchema,
+  resetStaffPasswordSchema,
+  updateLotStatusSchema,
+  updateStaffSchema,
+} from '../validators/adminValidators.js';
 
 export const v1Router = Router();
 
@@ -101,6 +125,19 @@ v1Router.post(
   cancelBookingHandler
 );
 
+// Gate Operator / Staff Authentication & Profile endpoints
+v1Router.post(
+  '/staff/auth/login',
+  validateBody(staffLoginSchema),
+  staffLoginHandler
+);
+v1Router.get(
+  '/staff/me',
+  authenticateJwt,
+  requireRoles('GATE_OPERATOR'),
+  getStaffMeHandler
+);
+
 // QR Gate Verification endpoint (Protected: Gate Operators only)
 v1Router.post(
   '/qr/verify',
@@ -108,6 +145,71 @@ v1Router.post(
   requireRoles('GATE_OPERATOR'),
   validateBody(verifyQrSchema),
   verifyQrHandler
+);
+
+// Admin Portal Authentication & Protected Management Endpoints
+v1Router.post(
+  '/admin/auth/login',
+  validateBody(adminLoginSchema),
+  adminLoginHandler
+);
+v1Router.get(
+  '/admin/me',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  getAdminMeHandler
+);
+v1Router.get(
+  '/admin/dashboard',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  getAdminDashboardHandler
+);
+v1Router.get(
+  '/admin/staff',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  listAdminStaffHandler
+);
+v1Router.post(
+  '/admin/staff',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  validateBody(createStaffSchema),
+  createAdminStaffHandler
+);
+v1Router.patch(
+  '/admin/staff/:id',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  validateBody(updateStaffSchema),
+  updateAdminStaffHandler
+);
+v1Router.post(
+  '/admin/staff/:id/reset-password',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  validateBody(resetStaffPasswordSchema),
+  resetAdminStaffPasswordHandler
+);
+v1Router.get(
+  '/admin/parking',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  listAdminParkingHandler
+);
+v1Router.patch(
+  '/admin/parking/lots/:id/status',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  validateBody(updateLotStatusSchema),
+  updateAdminLotStatusHandler
+);
+v1Router.get(
+  '/admin/bookings',
+  authenticateJwt,
+  requireRoles('ADMIN'),
+  listAdminBookingsHandler
 );
 
 // Public Parking Lots & Ghat Zones endpoints

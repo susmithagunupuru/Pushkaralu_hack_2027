@@ -12,11 +12,9 @@ import { StaffLoginPage } from './pages/staff/StaffLoginPage';
 import { StaffDashboardPage } from './pages/staff/StaffDashboardPage';
 import { AdminLoginPage } from './pages/admin/AdminLoginPage';
 import { AdminOverviewPage } from './pages/admin/AdminOverviewPage';
+import { AdminStaffManagementPage } from './pages/admin/AdminStaffManagementPage';
 import { ParkingAreaManagementPage } from './pages/admin/ParkingAreaManagementPage';
-import { GhatManagementPage } from './pages/admin/GhatManagementPage';
-import { ShuttleManagementPage } from './pages/admin/ShuttleManagementPage';
-import { TrafficManagementPage } from './pages/admin/TrafficManagementPage';
-import { ReportsAnalyticsPage } from './pages/admin/ReportsAnalyticsPage';
+import { AdminBookingsPage } from './pages/admin/AdminBookingsPage';
 
 const ScrollToHash: React.FC = () => {
   const { pathname, hash } = useLocation();
@@ -53,14 +51,12 @@ export const App: React.FC = () => {
           <Route path="/staff/login" element={<StaffLoginPage />} />
           <Route path="/staff/dashboard" element={<StaffDashboardPage />} />
 
-          {/* Admin Portal (7 Screens) */}
+          {/* Admin Portal (MVP) */}
           <Route path="/admin/login" element={<AdminLoginPage />} />
           <Route path="/admin/overview" element={<AdminOverviewPage />} />
+          <Route path="/admin/staff" element={<AdminStaffManagementPage />} />
           <Route path="/admin/parking-areas" element={<ParkingAreaManagementPage />} />
-          <Route path="/admin/ghats" element={<GhatManagementPage />} />
-          <Route path="/admin/shuttle" element={<ShuttleManagementPage />} />
-          <Route path="/admin/traffic" element={<TrafficManagementPage />} />
-          <Route path="/admin/reports" element={<ReportsAnalyticsPage />} />
+          <Route path="/admin/bookings" element={<AdminBookingsPage />} />
 
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

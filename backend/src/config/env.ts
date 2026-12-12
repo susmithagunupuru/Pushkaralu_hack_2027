@@ -33,6 +33,8 @@ const envSchema = z.object({
     .default('flowgate-dev-auth-jwt-secret-change-in-prod-2026'),
   QR_PASS_TTL_HOURS: z.coerce.number().positive().default(24),
   DRIVER_JWT_TTL_HOURS: z.coerce.number().positive().default(24),
+  STAFF_JWT_TTL_HOURS: z.coerce.number().positive().default(12),
+  ADMIN_JWT_TTL_HOURS: z.coerce.number().positive().default(8),
   // Explicit hackathon demonstration mode toggle (disabled by default; NOT for production use)
   DEMO_AUTH_ENABLED: z
     .string()
