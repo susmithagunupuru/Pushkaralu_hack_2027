@@ -16,6 +16,8 @@ let driverAuthToken: string | null = null;
 let authExpiredListener: ((reason: string) => void) | null = null;
 let staffAuthToken: string | null = null;
 let staffAuthExpiredListener: ((reason: string) => void) | null = null;
+let adminAuthToken: string | null = null;
+let adminAuthExpiredListener: ((reason: string) => void) | null = null;
 
 export function setDriverAuthSessionToken(token: string | null): void {
   driverAuthToken = token ? token.trim() : null;
@@ -43,6 +45,20 @@ export function registerStaffAuthExpiredHandler(
   staffAuthExpiredListener = handler;
 }
 
+export function setAdminAuthSessionToken(token: string | null): void {
+  adminAuthToken = token ? token.trim() : null;
+}
+
+export function getAdminAuthSessionToken(): string | null {
+  return adminAuthToken;
+}
+
+export function registerAdminAuthExpiredHandler(
+  handler: ((reason: string) => void) | null
+): void {
+  adminAuthExpiredListener = handler;
+}
+
 export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
@@ -60,11 +76,18 @@ export class ApiError extends Error {
 interface RequestOptions extends RequestInit {
   requiresDriverAuth?: boolean;
   requiresStaffAuth?: boolean;
+  requiresAdminAuth?: boolean;
 }
 
 async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
   let response: Response;
-  const { headers: initHeaders, requiresDriverAuth, requiresStaffAuth, ...restInit } = init ?? {};
+  const {
+    headers: initHeaders,
+    requiresDriverAuth,
+    requiresStaffAuth,
+    requiresAdminAuth,
+    ...restInit
+  } = init ?? {};
 
   const authHeaders: Record<string, string> = {};
   if (requiresDriverAuth) {
@@ -81,6 +104,13 @@ async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
       throw new ApiError(401, 'AUTH_REQUIRED', msg);
     }
     authHeaders.Authorization = `Bearer ${staffAuthToken}`;
+  } else if (requiresAdminAuth) {
+    if (!adminAuthToken) {
+      const msg = 'Administrator session required. Please sign in to continue.';
+      adminAuthExpiredListener?.(msg);
+      throw new ApiError(401, 'AUTH_REQUIRED', msg);
+    }
+    authHeaders.Authorization = `Bearer ${adminAuthToken}`;
   }
 
   try {
@@ -131,6 +161,13 @@ async function requestJson<T>(path: string, init?: RequestOptions): Promise<T> {
       (errCode === 'TOKEN_EXPIRED' || errCode === 'INVALID_TOKEN' || errCode === 'AUTH_REQUIRED')
     ) {
       staffAuthExpiredListener?.(errMsg);
+    }
+    if (
+      requiresAdminAuth &&
+      response.status === 401 &&
+      (errCode === 'TOKEN_EXPIRED' || errCode === 'INVALID_TOKEN' || errCode === 'AUTH_REQUIRED')
+    ) {
+      adminAuthExpiredListener?.(errMsg);
     }
     throw new ApiError(response.status, errCode, errMsg, body?.details);
   }
@@ -591,4 +628,260 @@ export async function verifyQrPassApi(payload: {
       : undefined,
     body: JSON.stringify(payload),
   });
+}
+
+export interface AdminProfileDto {
+  id: string;
+  staffCode: string;
+  username: string;
+  email: string | null;
+  name: string;
+  role: 'ADMIN';
+}
+
+export interface AdminAuthSessionResponse {
+  token: string;
+  tokenType: 'Bearer';
+  expiresAt: string;
+  admin: AdminProfileDto;
+}
+
+export interface AdminDashboardSummaryDto {
+  totalParkingLots: number;
+  totalCapacity: number;
+  availableSlots: number;
+  occupiedSlots: number;
+  reservedSlots: number;
+  activeBookings: number;
+  reservedBookings: number;
+  occupiedBookings: number;
+  completedBookings: number;
+  cancelledBookings: number;
+  operationalLots: number;
+  closedLots: number;
+  maintenanceLots: number;
+  fullLots: number;
+  activeStaffCount: number;
+  fetchedAt: string;
+}
+
+export interface AdminStaffDto {
+  id: string;
+  staffCode: string;
+  username: string;
+  email: string | null;
+  mobileNumber: string;
+  name: string;
+  role: 'GATE_OPERATOR';
+  isActive: boolean;
+  assignedLotId: string | null;
+  assignedLotCode: string | null;
+  assignedLotName: string | null;
+  assignedZoneCode: string | null;
+  assignedZoneName: string | null;
+  assignedGateName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AdminManagedLotStatus = 'OPERATIONAL' | 'CLOSED' | 'MAINTENANCE';
+export type BackendLotStatus = AdminManagedLotStatus | 'NEAR_FULL' | 'FULL';
+
+export interface AdminParkingZoneDto {
+  id: string;
+  code: string;
+  name: string;
+  ghatName: string;
+  location: string;
+  crowdStatus: string;
+  lotCount: number;
+  totalCapacity: number;
+  occupiedCount: number;
+  reservedCount: number;
+  availableSlots: number;
+}
+
+export interface AdminParkingLotDto {
+  id: string;
+  code: string;
+  name: string;
+  zoneId: string;
+  zoneCode: string;
+  zoneName: string;
+  associatedGhat: string;
+  gateName: string;
+  shuttleBay: string;
+  allowedVehicleTypes: VehicleType[];
+  totalCapacity: number;
+  occupiedCount: number;
+  reservedCount: number;
+  disabledCount: number;
+  availableSlots: number;
+  activeBookingsCount: number;
+  trafficCongestionLevel: 'low' | 'moderate' | 'heavy' | 'closed';
+  status: BackendLotStatus;
+  updatedAt: string;
+}
+
+export interface AdminParkingResponse {
+  zones: AdminParkingZoneDto[];
+  lots: AdminParkingLotDto[];
+}
+
+export interface AdminBookingMonitoringItemDto {
+  id: string;
+  bookingRef: string;
+  status: 'RESERVED' | 'OCCUPIED' | 'COMPLETED' | 'CANCELLED';
+  vehicleNumber: string;
+  vehicleType: VehicleType;
+  passengers: number;
+  destinationGhat: string;
+  parkingZone: {
+    id: string;
+    code: string;
+    name: string;
+  };
+  parkingLot: {
+    id: string;
+    code: string;
+    name: string;
+    gateName: string;
+  };
+  parkingSlot: {
+    id: string;
+    code: string;
+    slotLabel: string;
+  };
+  allocatedAt: string;
+  entryTime: string | null;
+  exitTime: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+}
+
+export interface AdminBookingsResponse {
+  items: AdminBookingMonitoringItemDto[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    hasNextPage: boolean;
+    hasPreviousPage: boolean;
+  };
+}
+
+export async function adminLoginApi(payload: {
+  identifier: string;
+  password: string;
+}): Promise<AdminAuthSessionResponse> {
+  return requestJson<AdminAuthSessionResponse>('/api/v1/admin/auth/login', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getAdminMeApi(): Promise<AdminProfileDto> {
+  return requestJson<AdminProfileDto>('/api/v1/admin/me', {
+    requiresAdminAuth: true,
+  });
+}
+
+export async function getAdminDashboardApi(): Promise<AdminDashboardSummaryDto> {
+  return requestJson<AdminDashboardSummaryDto>('/api/v1/admin/dashboard', {
+    requiresAdminAuth: true,
+  });
+}
+
+export async function listAdminStaffApi(): Promise<AdminStaffDto[]> {
+  return requestJson<AdminStaffDto[]>('/api/v1/admin/staff', {
+    requiresAdminAuth: true,
+  });
+}
+
+export async function createAdminStaffApi(payload: {
+  name: string;
+  username: string;
+  email?: string;
+  mobileNumber: string;
+  staffCode?: string;
+  password: string;
+  assignedLotId: string;
+  assignedGateName?: string;
+}): Promise<AdminStaffDto> {
+  return requestJson<AdminStaffDto>('/api/v1/admin/staff', {
+    method: 'POST',
+    requiresAdminAuth: true,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAdminStaffApi(
+  id: string,
+  payload: {
+    name?: string;
+    assignedLotId?: string | null;
+    assignedGateName?: string | null;
+    isActive?: boolean;
+  }
+): Promise<AdminStaffDto> {
+  return requestJson<AdminStaffDto>(`/api/v1/admin/staff/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    requiresAdminAuth: true,
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resetAdminStaffPasswordApi(
+  id: string,
+  newPassword: string
+): Promise<{ id: string; username: string; staffCode: string }> {
+  return requestJson<{ id: string; username: string; staffCode: string }>(
+    `/api/v1/admin/staff/${encodeURIComponent(id)}/reset-password`,
+    {
+      method: 'POST',
+      requiresAdminAuth: true,
+      body: JSON.stringify({ newPassword }),
+    }
+  );
+}
+
+export async function listAdminParkingApi(): Promise<AdminParkingResponse> {
+  return requestJson<AdminParkingResponse>('/api/v1/admin/parking', {
+    requiresAdminAuth: true,
+  });
+}
+
+export async function updateAdminLotStatusApi(
+  id: string,
+  status: AdminManagedLotStatus
+): Promise<AdminParkingLotDto> {
+  return requestJson<AdminParkingLotDto>(
+    `/api/v1/admin/parking/lots/${encodeURIComponent(id)}/status`,
+    {
+      method: 'PATCH',
+      requiresAdminAuth: true,
+      body: JSON.stringify({ status }),
+    }
+  );
+}
+
+export async function listAdminBookingsApi(params?: {
+  search?: string;
+  status?: 'RESERVED' | 'OCCUPIED' | 'COMPLETED' | 'CANCELLED' | '';
+  page?: number;
+  limit?: number;
+}): Promise<AdminBookingsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.search?.trim()) qs.set('search', params.search.trim());
+  if (params?.status) qs.set('status', params.status);
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return requestJson<AdminBookingsResponse>(
+    `/api/v1/admin/bookings${query ? `?${query}` : ''}`,
+    {
+      requiresAdminAuth: true,
+    }
+  );
 }

@@ -528,6 +528,21 @@ async function getSeedStaffPasswordHash(): Promise<string> {
   return hash;
 }
 
+let cachedAdminHash: { password: string; hash: string } | null = null;
+
+async function getSeedAdminPasswordHash(): Promise<string> {
+  const defaultPassword =
+    process.env.SEED_ADMIN_PASSWORD?.trim() ||
+    process.env.SEED_STAFF_DEFAULT_PASSWORD?.trim() ||
+    'FlowGateStaff#2027';
+  if (cachedAdminHash && cachedAdminHash.password === defaultPassword) {
+    return cachedAdminHash.hash;
+  }
+  const hash = await bcrypt.hash(defaultPassword, 10);
+  cachedAdminHash = { password: defaultPassword, hash };
+  return hash;
+}
+
 const OPERATOR_NAMES = [
   'K. Srinivas Rao',
   'M. Venkata Lakshmi',
@@ -590,13 +605,16 @@ async function seedStaffAccounts(): Promise<void> {
     });
   }
 
+  const adminPasswordHash = await getSeedAdminPasswordHash();
+
   await prisma.staff.upsert({
     where: { username: 'admin_flowgate' },
     update: {
       staffCode: 'GSP-ADM-01',
+      email: 'admin@flowgate.gov.in',
       mobileNumber: '+919848000099',
       name: 'Command Control Supervisor',
-      passwordHash,
+      passwordHash: adminPasswordHash,
       role: StaffRole.ADMIN,
       assignedLotId: null,
       assignedGateName: null,
@@ -605,9 +623,10 @@ async function seedStaffAccounts(): Promise<void> {
     create: {
       staffCode: 'GSP-ADM-01',
       username: 'admin_flowgate',
+      email: 'admin@flowgate.gov.in',
       mobileNumber: '+919848000099',
       name: 'Command Control Supervisor',
-      passwordHash,
+      passwordHash: adminPasswordHash,
       role: StaffRole.ADMIN,
       assignedLotId: null,
       assignedGateName: null,

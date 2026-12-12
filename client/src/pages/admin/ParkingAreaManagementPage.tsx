@@ -1,419 +1,342 @@
-import React, { useState } from 'react';
-import { Plus, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { io } from 'socket.io-client';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { AdminLayout } from '../../components/AdminLayout';
+import {
+  ApiError,
+  listAdminParkingApi,
+  SOCKET_URL,
+  updateAdminLotStatusApi,
+  type AdminManagedLotStatus,
+  type AdminParkingLotDto,
+  type AdminParkingZoneDto,
+  type BackendLotStatus,
+} from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
-import type { ParkingArea, SlotStatus, VehicleType } from '../../types/parking';
 
-const ALL_VEHICLE_TYPES: VehicleType[] = ['Car', 'Two Wheeler', 'SUV', 'Van', 'Bus', 'Other'];
+function lotStatusBadgeClass(status: BackendLotStatus): string {
+  if (status === 'OPERATIONAL') return 'bg-success-container text-on-success-container';
+  if (status === 'NEAR_FULL') return 'bg-warning-container text-on-warning-container';
+  if (status === 'FULL') return 'bg-light-error-container text-light-on-error-container';
+  if (status === 'MAINTENANCE') return 'bg-warning-container text-on-warning-container';
+  return 'bg-disabled-slot-container text-on-disabled-slot-container';
+}
 
 export const ParkingAreaManagementPage: React.FC = () => {
-  const { state, upsertParkingArea, toggleSlotStatus } = useParking();
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedZoneId, setSelectedZoneId] = useState(state.parkingAreas[0]?.id ?? 'P1');
+  const { adminAuthSession } = useParking();
 
-  const [modalOpen, setModalOpen] = useState(false);
-  const [editingId, setEditingId] = useState<string | undefined>(undefined);
-  const [formName, setFormName] = useState('');
-  const [formCapacity, setFormCapacity] = useState(800);
-  const [formGhat, setFormGhat] = useState('Pushkar Ghat');
-  const [formStaff, setFormStaff] = useState(12);
-  const [formShift, setFormShift] = useState('Shift A');
-  const [formStatus, setFormStatus] = useState<ParkingArea['status']>('Operational');
-  const [formVehicleTypes, setFormVehicleTypes] = useState<VehicleType[]>(['Car', 'SUV']);
+  const [zones, setZones] = useState<AdminParkingZoneDto[]>([]);
+  const [lots, setLots] = useState<AdminParkingLotDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [bannerMsg, setBannerMsg] = useState('');
+  const [busyLotId, setBusyLotId] = useState<string | null>(null);
+  const [closeConfirmLot, setCloseConfirmLot] = useState<AdminParkingLotDto | null>(null);
 
-  const q = searchQuery.trim().toLowerCase();
-  const filteredAreas = state.parkingAreas.filter(
-    (a) =>
-      !q ||
-      a.name.toLowerCase().includes(q) ||
-      a.associatedGhat.toLowerCase().includes(q) ||
-      a.id.toLowerCase().includes(q)
-  );
+  const loadParking = useCallback(async () => {
+    if (!adminAuthSession?.token) return;
+    setLoading(true);
+    setErrorMsg('');
+    try {
+      const data = await listAdminParkingApi();
+      setZones(data.zones);
+      setLots(data.lots);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError
+          ? err.message
+          : 'Unable to fetch parking zones and lots from server.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [adminAuthSession?.token]);
 
-  const selectedZone =
-    state.parkingAreas.find((a) => a.id === selectedZoneId) ?? state.parkingAreas[0];
+  useEffect(() => {
+    void loadParking();
+  }, [loadParking]);
 
-  const openAddModal = () => {
-    setEditingId(undefined);
-    setFormName('');
-    setFormCapacity(600);
-    setFormGhat('Pushkar Ghat');
-    setFormStaff(10);
-    setFormShift('Shift A');
-    setFormStatus('Operational');
-    setFormVehicleTypes(['Car', 'SUV', 'Two Wheeler']);
-    setModalOpen(true);
-  };
-
-  const openEditModal = (area: ParkingArea) => {
-    setEditingId(area.id);
-    setFormName(area.name);
-    setFormCapacity(area.capacity);
-    setFormGhat(area.associatedGhat);
-    setFormStaff(area.staffCount);
-    setFormShift(area.shift);
-    setFormStatus(area.status);
-    setFormVehicleTypes(area.vehicleTypes);
-    setModalOpen(true);
-  };
-
-  const toggleVehicleType = (vt: VehicleType) => {
-    setFormVehicleTypes((prev) =>
-      prev.includes(vt) ? prev.filter((item) => item !== vt) : [...prev, vt]
-    );
-  };
-
-  const handleSave = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formName.trim()) return;
-    upsertParkingArea({
-      id: editingId,
-      name: formName.trim(),
-      associatedGhat: formGhat,
-      capacity: Number(formCapacity) || 500,
-      vehicleTypes: formVehicleTypes,
-      staffCount: Number(formStaff) || 10,
-      shift: formShift,
-      status: formStatus,
+  useEffect(() => {
+    if (!adminAuthSession?.token) return;
+    const socket = io(SOCKET_URL || undefined, {
+      transports: ['websocket', 'polling'],
+      autoConnect: true,
+      auth: { token: adminAuthSession.token },
     });
-    setModalOpen(false);
-  };
+    socket.on('lot:updated', () => {
+      void loadParking();
+    });
+    return () => {
+      socket.disconnect();
+    };
+  }, [adminAuthSession?.token, loadParking]);
 
-  const slotCardClass = (st: SlotStatus) => {
-    if (st === 'available')
-      return 'border-success/40 bg-success-container text-on-success-container';
-    if (st === 'occupied')
-      return 'border-light-error/40 bg-light-error-container text-light-on-error-container';
-    if (st === 'reserved')
-      return 'border-warning/40 bg-warning-container text-on-warning-container';
-    return 'border-disabled-slot/40 bg-disabled-slot-container text-on-disabled-slot-container';
+  const applyLotStatus = async (lot: AdminParkingLotDto, nextStatus: AdminManagedLotStatus) => {
+    setBusyLotId(lot.id);
+    setErrorMsg('');
+    try {
+      const updated = await updateAdminLotStatusApi(lot.id, nextStatus);
+      setLots((prev) => prev.map((row) => (row.id === updated.id ? updated : row)));
+      setBannerMsg(`Updated ${updated.code} (${updated.name}) status to ${updated.status}.`);
+      setCloseConfirmLot(null);
+      void loadParking();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof ApiError ? err.message : 'Failed to update parking lot status.'
+      );
+    } finally {
+      setBusyLotId(null);
+    }
   };
 
   return (
     <AdminLayout
-      searchQuery={searchQuery}
-      onSearchChange={setSearchQuery}
-      searchPlaceholder="Filter parking areas..."
-    >
-      <div className="flex flex-wrap items-center justify-between gap-gutter-md">
-        <div>
-          <h1 className="font-headline text-headline-md text-light-primary">
-            Parking Area Management
-          </h1>
-          <p className="font-body text-body-md text-light-on-surface-variant">
-            Configure capacity, vehicle restrictions, associated ghats, and staff assignments.
-          </p>
-        </div>
+      title="Parking Management"
+      headerRight={
         <button
           type="button"
-          onClick={openAddModal}
-          className="inline-flex items-center gap-gutter-xs min-h-[44px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg shadow-sm hover:opacity-90"
+          onClick={() => void loadParking()}
+          disabled={loading}
+          className="inline-flex items-center gap-1.5 min-h-[38px] px-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-low font-body text-label-md text-light-on-surface"
         >
-          <Plus className="w-4 h-4" aria-hidden="true" />
-          <span>Add Parking Area</span>
+          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <span>Refresh</span>
         </button>
-      </div>
+      }
+    >
+      {bannerMsg && (
+        <div className="rounded-lg bg-success-container text-on-success-container border border-success/40 px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm">
+          <p className="font-body text-label-lg">{bannerMsg}</p>
+          <button type="button" onClick={() => setBannerMsg('')} aria-label="Dismiss" className="p-1">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
-      {/* Parking Areas Table */}
-      <section className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
-            <thead className="bg-light-surface-container-low border-b border-light-outline-variant">
-              <tr>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Parking Area
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Associated Ghat
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Vehicle Types
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Capacity
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Assigned Staff
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Status
-                </th>
-                <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
-                  Actions
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-light-outline-variant">
-              {filteredAreas.map((area) => {
-                const free = Math.max(
-                  0,
-                  area.capacity - area.occupied - area.reserved - area.disabledCount
-                );
-                return (
-                  <tr
-                    key={area.id}
-                    className={`hover:bg-light-surface-container-low/50 ${
-                      selectedZoneId === area.id ? 'bg-light-primary-container/20' : ''
-                    }`}
-                  >
-                    <td className="px-gutter-md py-gutter-sm">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedZoneId(area.id)}
-                        className="font-body text-title-md text-light-primary hover:underline text-left"
-                      >
-                        {area.name}
-                      </button>
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-body text-body-md">
-                      {area.associatedGhat}
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-body text-label-md">
-                      {area.vehicleTypes.join(', ')}
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-mono text-mono-md tabular-nums">
-                      {area.capacity.toLocaleString()} ({free.toLocaleString()} free)
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm font-body text-body-md">
-                      {area.staffCount} Staff ({area.shift})
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm">
-                      <span
-                        className={`px-gutter-sm py-gutter-xs rounded-full font-body text-label-sm ${
-                          area.status === 'Operational'
-                            ? 'bg-success-container text-on-success-container'
-                            : area.status === 'Near Full'
-                              ? 'bg-warning-container text-on-warning-container'
-                              : area.status === 'Full'
-                                ? 'bg-light-error-container text-light-on-error-container'
-                                : 'bg-disabled-slot-container text-on-disabled-slot-container'
-                        }`}
-                      >
-                        {area.status}
-                      </span>
-                    </td>
-                    <td className="px-gutter-md py-gutter-sm flex items-center gap-gutter-sm">
-                      <button
-                        type="button"
-                        onClick={() => openEditModal(area)}
-                        className="font-body text-label-md text-light-secondary hover:underline"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedZoneId(area.id)}
-                        className="font-body text-label-md text-light-primary hover:underline"
-                      >
-                        Slots
-                      </button>
-                    </td>
+      {errorMsg && (
+        <div
+          role="alert"
+          className="rounded-lg bg-light-error-container text-light-on-error-container border border-light-error/30 p-gutter-md flex items-center gap-gutter-sm"
+        >
+          <AlertCircle className="w-5 h-5 shrink-0" aria-hidden="true" />
+          <p className="font-body text-body-md">{errorMsg}</p>
+        </div>
+      )}
+
+      {/* Parking Zones Summary */}
+      <section aria-label="Parking zones" className="flex flex-col gap-gutter-sm">
+        <h2 className="font-headline text-title-lg text-light-primary">
+          Parking Zones ({zones.length})
+        </h2>
+        {loading && zones.length === 0 ? (
+          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md font-body text-body-md text-light-on-surface-variant">
+            Loading parking zones...
+          </div>
+        ) : zones.length === 0 ? (
+          <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md font-body text-body-md text-light-on-surface-variant">
+            No parking zones configured.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-gutter-sm">
+            {zones.map((zone) => (
+              <div
+                key={zone.id}
+                className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-md flex flex-col gap-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-headline text-title-md text-light-primary">
+                    {zone.ghatName}
+                  </span>
+                  <span className="font-mono text-label-sm text-light-on-surface-variant">
+                    {zone.lotCount} lots
+                  </span>
+                </div>
+                <p className="font-body text-label-md text-light-on-surface-variant">
+                  {zone.location}
+                </p>
+                <p className="font-mono text-label-md text-success mt-1">
+                  {zone.availableSlots} / {zone.totalCapacity} available
+                  <span className="text-light-on-surface-variant ml-2">
+                    ({zone.occupiedCount} occ, {zone.reservedCount} res)
+                  </span>
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Parking Lots Table */}
+      <section aria-label="Parking lots" className="flex flex-col gap-gutter-sm">
+        <h2 className="font-headline text-title-lg text-light-primary">
+          Parking Lots ({lots.length})
+        </h2>
+        <div className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant overflow-hidden">
+          {loading && lots.length === 0 ? (
+            <div className="p-gutter-xl text-center font-body text-body-md text-light-on-surface-variant">
+              Loading parking lots...
+            </div>
+          ) : lots.length === 0 ? (
+            <div className="p-gutter-xl text-center font-body text-body-md text-light-on-surface-variant">
+              No parking lots found.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="bg-light-surface-container-low border-b border-light-outline-variant">
+                  <tr>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Lot &amp; Gate
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Zone / Ghat
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Total
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Occupied
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Reserved
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Available
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Status
+                    </th>
+                    <th className="px-gutter-md py-gutter-sm font-body text-label-md text-light-on-surface-variant">
+                      Status Control
+                    </th>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
+                </thead>
+                <tbody className="divide-y divide-light-outline-variant">
+                  {lots.map((lot) => {
+                    const isClosed = lot.status === 'CLOSED';
+                    const isMaint = lot.status === 'MAINTENANCE';
+                    const isOpen =
+                      lot.status === 'OPERATIONAL' ||
+                      lot.status === 'NEAR_FULL' ||
+                      lot.status === 'FULL';
 
-      {/* Detailed Parking Area Visual Slot Grid */}
-      <section
-        id="slot-grid-section"
-        className="bg-light-surface-container-lowest rounded-lg border border-light-outline-variant p-gutter-lg shadow-sm flex flex-col gap-gutter-md"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-          <div>
-            <div className="flex flex-wrap items-center gap-gutter-sm">
-              <h2 className="font-headline text-title-lg text-light-primary">
-                Zone Detail: {selectedZone.name} — Slot Matrix
-              </h2>
-              <select
-                aria-label="Select Zone for Matrix"
-                value={selectedZone.id}
-                onChange={(e) => setSelectedZoneId(e.target.value)}
-                className="min-h-[36px] px-gutter-sm rounded border border-light-outline-variant bg-light-surface-container-low font-body text-label-md"
-              >
-                {state.parkingAreas.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <p className="font-body text-body-md text-light-on-surface-variant mt-1">
-              Click any slot to toggle maintenance/disabled status or free an occupied/reserved
-              bay.
-            </p>
-          </div>
-          <div className="flex items-center gap-gutter-md font-body text-label-sm">
-            <span className="inline-flex items-center gap-gutter-xs">
-              <span className="w-3 h-3 rounded-sm bg-success" /> Available
-            </span>
-            <span className="inline-flex items-center gap-gutter-xs">
-              <span className="w-3 h-3 rounded-sm bg-light-error" /> Occupied
-            </span>
-            <span className="inline-flex items-center gap-gutter-xs">
-              <span className="w-3 h-3 rounded-sm bg-warning" /> Reserved
-            </span>
-            <span className="inline-flex items-center gap-gutter-xs">
-              <span className="w-3 h-3 rounded-sm bg-disabled-slot" /> Disabled
-            </span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-5 sm:grid-cols-10 gap-gutter-sm">
-          {selectedZone.slots.map((slot) => (
-            <button
-              key={slot.id}
-              type="button"
-              onClick={() => toggleSlotStatus(selectedZone.id, slot.id)}
-              title={`${slot.id} (${slot.vehicleType}) — ${slot.status}`}
-              className={`p-gutter-sm rounded border text-center font-mono text-mono-md transition-transform hover:scale-105 ${slotCardClass(
-                slot.status
-              )}`}
-            >
-              {slot.code}
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {/* Add / Edit Parking Area Modal */}
-      {modalOpen && (
-        <div className="fixed inset-0 z-50 bg-light-inverse-surface/60 flex items-center justify-center p-gutter-md">
-          <div className="bg-light-surface-container-lowest rounded-xl border border-light-outline-variant p-gutter-lg max-w-lg w-full shadow-xl flex flex-col gap-gutter-md">
-            <div className="flex items-center justify-between border-b border-light-outline-variant pb-gutter-sm">
-              <h3 className="font-headline text-title-lg text-light-primary">
-                {editingId ? 'Edit Parking Area' : 'Add New Parking Area'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setModalOpen(false)}
-                aria-label="Close"
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-light-surface-container-low"
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </button>
-            </div>
-            <form onSubmit={handleSave} className="flex flex-col gap-gutter-md">
-              <label className="flex flex-col gap-gutter-xs">
-                <span className="font-body text-label-md">Parking Area Name</span>
-                <input
-                  type="text"
-                  required
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder="e.g. Godavari Bund Sector C"
-                  className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                />
-              </label>
-
-              <div className="grid grid-cols-2 gap-gutter-sm">
-                <label className="flex flex-col gap-gutter-xs">
-                  <span className="font-body text-label-md">Total Capacity</span>
-                  <input
-                    type="number"
-                    min={50}
-                    max={5000}
-                    required
-                    value={formCapacity}
-                    onChange={(e) => setFormCapacity(Number(e.target.value))}
-                    className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                  />
-                </label>
-                <label className="flex flex-col gap-gutter-xs">
-                  <span className="font-body text-label-md">Associated Ghat</span>
-                  <select
-                    value={formGhat}
-                    onChange={(e) => setFormGhat(e.target.value)}
-                    className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                  >
-                    {state.ghats.map((g) => (
-                      <option key={g.id} value={g.name}>
-                        {g.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <div className="grid grid-cols-3 gap-gutter-sm">
-                <label className="flex flex-col gap-gutter-xs">
-                  <span className="font-body text-label-md">Assigned Staff</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={100}
-                    value={formStaff}
-                    onChange={(e) => setFormStaff(Number(e.target.value))}
-                    className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                  />
-                </label>
-                <label className="flex flex-col gap-gutter-xs">
-                  <span className="font-body text-label-md">Shift</span>
-                  <select
-                    value={formShift}
-                    onChange={(e) => setFormShift(e.target.value)}
-                    className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                  >
-                    <option value="Shift A">Shift A</option>
-                    <option value="Shift B">Shift B</option>
-                    <option value="Shift C">Shift C</option>
-                  </select>
-                </label>
-                <label className="flex flex-col gap-gutter-xs">
-                  <span className="font-body text-label-md">Status</span>
-                  <select
-                    value={formStatus}
-                    onChange={(e) => setFormStatus(e.target.value as ParkingArea['status'])}
-                    className="min-h-[44px] px-gutter-md rounded border border-light-outline-variant"
-                  >
-                    <option value="Operational">Operational</option>
-                    <option value="Near Full">Near Full</option>
-                    <option value="Maintenance">Maintenance</option>
-                  </select>
-                </label>
-              </div>
-
-              <div className="flex flex-col gap-gutter-xs">
-                <span className="font-body text-label-md">Allowed Vehicle Types</span>
-                <div className="flex flex-wrap gap-gutter-xs">
-                  {ALL_VEHICLE_TYPES.map((vt) => {
-                    const active = formVehicleTypes.includes(vt);
                     return (
-                      <button
-                        key={vt}
-                        type="button"
-                        onClick={() => toggleVehicleType(vt)}
-                        className={`px-gutter-sm py-gutter-xs rounded border font-body text-label-sm ${
-                          active
-                            ? 'bg-light-primary text-light-on-primary border-light-primary'
-                            : 'bg-light-surface-container-low text-light-on-surface border-light-outline-variant'
-                        }`}
-                      >
-                        {vt}
-                      </button>
+                      <tr key={lot.id} className="hover:bg-light-surface-container-low/50">
+                        <td className="px-gutter-md py-gutter-sm">
+                          <p className="font-body text-title-md text-light-primary">
+                            {lot.code} — {lot.name}
+                          </p>
+                          <p className="font-body text-label-sm text-light-on-surface-variant">
+                            {lot.gateName}
+                          </p>
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface">
+                          {lot.associatedGhat}
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm font-mono text-mono-md tabular-nums">
+                          {lot.totalCapacity}
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm font-mono text-mono-md tabular-nums text-light-error">
+                          {lot.occupiedCount}
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm font-mono text-mono-md tabular-nums text-light-tertiary">
+                          {lot.reservedCount}
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm font-mono text-mono-md tabular-nums text-success font-semibold">
+                          {lot.availableSlots}
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm">
+                          <span
+                            className={`inline-flex px-gutter-sm py-0.5 rounded-full font-body text-label-sm ${lotStatusBadgeClass(
+                              lot.status
+                            )}`}
+                          >
+                            {lot.status}
+                          </span>
+                        </td>
+                        <td className="px-gutter-md py-gutter-sm">
+                          <div className="flex flex-wrap items-center gap-gutter-xs">
+                            {!isOpen && (
+                              <button
+                                type="button"
+                                disabled={busyLotId === lot.id}
+                                onClick={() => void applyLotStatus(lot, 'OPERATIONAL')}
+                                className="px-gutter-sm py-1 rounded bg-success-container text-on-success-container font-body text-label-sm hover:opacity-90 disabled:opacity-50"
+                              >
+                                Reopen
+                              </button>
+                            )}
+                            {!isMaint && (
+                              <button
+                                type="button"
+                                disabled={busyLotId === lot.id}
+                                onClick={() => void applyLotStatus(lot, 'MAINTENANCE')}
+                                className="px-gutter-sm py-1 rounded bg-warning-container text-on-warning-container font-body text-label-sm hover:opacity-90 disabled:opacity-50"
+                              >
+                                Maintenance
+                              </button>
+                            )}
+                            {!isClosed && (
+                              <button
+                                type="button"
+                                disabled={busyLotId === lot.id}
+                                onClick={() => setCloseConfirmLot(lot)}
+                                className="px-gutter-sm py-1 rounded bg-light-error-container text-light-on-error-container font-body text-label-sm hover:opacity-90 disabled:opacity-50"
+                              >
+                                Close Lot
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
                     );
                   })}
-                </div>
-              </div>
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
 
-              <div className="flex justify-end gap-gutter-sm pt-gutter-sm">
-                <button
-                  type="button"
-                  onClick={() => setModalOpen(false)}
-                  className="min-h-[44px] px-gutter-lg rounded border border-light-outline-variant font-body text-label-lg"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="min-h-[44px] px-gutter-lg rounded bg-light-primary text-light-on-primary font-body text-label-lg"
-                >
-                  Save Zone
-                </button>
-              </div>
-            </form>
+      {/* Confirm Lot Closure Modal */}
+      {closeConfirmLot && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-close-lot-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-light-inverse-surface/60 p-gutter-md"
+        >
+          <div className="max-w-sm w-full bg-light-surface-container-lowest rounded-xl border border-light-outline-variant p-gutter-lg flex flex-col gap-gutter-md">
+            <h2 id="confirm-close-lot-title" className="font-headline text-title-lg text-light-error">
+              Confirm Lot Closure
+            </h2>
+            <p className="font-body text-body-md text-light-on-surface">
+              Closing <strong>{closeConfirmLot.code} — {closeConfirmLot.name}</strong> excludes it
+              from all new driver parking allocations until reopened.
+            </p>
+            {closeConfirmLot.activeBookingsCount > 0 && (
+              <p className="rounded bg-warning-container text-on-warning-container px-gutter-sm py-gutter-xs font-body text-label-md">
+                Note: {closeConfirmLot.activeBookingsCount} existing active booking(s) remain preserved
+                for gate exit/completion.
+              </p>
+            )}
+            <div className="flex justify-end gap-gutter-sm">
+              <button
+                type="button"
+                onClick={() => setCloseConfirmLot(null)}
+                className="min-h-[42px] px-gutter-md rounded border border-light-outline-variant font-body text-label-md"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busyLotId === closeConfirmLot.id}
+                onClick={() => void applyLotStatus(closeConfirmLot, 'CLOSED')}
+                className="min-h-[42px] px-gutter-md rounded bg-light-error text-light-on-error font-body text-label-md disabled:opacity-60"
+              >
+                Confirm Close Lot
+              </button>
+            </div>
           </div>
         </div>
       )}

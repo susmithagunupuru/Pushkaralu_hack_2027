@@ -1,19 +1,54 @@
 import React, { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
-import { Lock, ShieldCheck } from 'lucide-react';
+import { Link, Navigate, useNavigate } from 'react-router-dom';
+import { AlertCircle, Lock, ShieldCheck } from 'lucide-react';
+import { ApiError } from '../../services/api';
 import { useParking } from '../../store/ParkingContext';
 
 export const AdminLoginPage: React.FC = () => {
-  const { state, adminLogin } = useParking();
+  const {
+    adminAuthSession,
+    adminAuthChecking,
+    adminAuthNotice,
+    clearAdminAuthNotice,
+    adminSessionLogin,
+  } = useParking();
   const navigate = useNavigate();
 
-  const [adminId, setAdminId] = useState(state.adminSession.adminId);
-  const [password, setPassword] = useState('••••••••••••');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  if (adminAuthSession && !adminAuthChecking) {
+    return <Navigate to="/admin/overview" replace />;
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    adminLogin(adminId);
-    navigate('/admin/overview');
+    if (submitting) return;
+
+    const trimmedId = identifier.trim();
+    if (!trimmedId || !password) {
+      setErrorMsg('Please enter your admin username or email and password.');
+      return;
+    }
+
+    setErrorMsg('');
+    clearAdminAuthNotice();
+    setSubmitting(true);
+
+    try {
+      await adminSessionLogin(trimmedId, password);
+      navigate('/admin/overview', { replace: true });
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setErrorMsg(err.message);
+      } else {
+        setErrorMsg('Unable to sign in. Please verify the backend server is running.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -30,19 +65,32 @@ export const AdminLoginPage: React.FC = () => {
             Administrator Login
           </h1>
           <p className="font-body text-body-md text-light-on-surface-variant">
-            Authorized government &amp; traffic command personnel only.
+            Sign in with authorized administrator credentials to manage gates, staff, and parking lots.
           </p>
         </div>
 
+        {(adminAuthNotice || errorMsg) && (
+          <div
+            role="alert"
+            className="rounded-md bg-light-error-container text-light-on-error-container border border-light-error/30 px-gutter-md py-gutter-sm flex items-start gap-gutter-sm"
+          >
+            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="font-body text-label-md">{errorMsg || adminAuthNotice}</p>
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="flex flex-col gap-gutter-md">
           <label className="flex flex-col gap-gutter-xs">
-            <span className="font-body text-label-lg text-light-on-surface">Admin ID</span>
+            <span className="font-body text-label-lg text-light-on-surface">
+              Username or Email
+            </span>
             <input
               type="text"
               required
-              value={adminId}
-              onChange={(e) => setAdminId(e.target.value)}
-              placeholder="Enter Admin ID"
+              autoComplete="username"
+              value={identifier}
+              onChange={(e) => setIdentifier(e.target.value)}
+              placeholder="e.g. admin_flowgate or admin@flowgate.gov.in"
               className="w-full min-h-[48px] px-gutter-md rounded border border-light-outline-variant bg-light-surface-container-lowest font-mono text-mono-md text-light-on-surface focus:border-light-primary focus:ring-2 focus:ring-light-primary/20"
             />
           </label>
@@ -52,6 +100,7 @@ export const AdminLoginPage: React.FC = () => {
             <input
               type="password"
               required
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
@@ -61,10 +110,13 @@ export const AdminLoginPage: React.FC = () => {
 
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary hover:opacity-90 transition-opacity duration-state-change shadow-sm mt-gutter-xs"
+            disabled={submitting}
+            className="w-full inline-flex items-center justify-center gap-gutter-sm min-h-[52px] px-gutter-lg py-gutter-sm rounded bg-light-primary text-light-on-primary hover:opacity-90 disabled:opacity-60 shadow-sm mt-gutter-xs"
           >
             <Lock className="w-4 h-4" aria-hidden="true" />
-            <span className="font-body text-label-lg">Secure Login</span>
+            <span className="font-body text-label-lg">
+              {submitting ? 'Signing In...' : 'Sign In'}
+            </span>
           </button>
         </form>
 

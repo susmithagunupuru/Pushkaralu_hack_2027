@@ -250,6 +250,7 @@ model Staff {
   id               String      @id @default(uuid()) @db.Uuid
   staffCode        String      @unique @map("staff_code")
   username         String      @unique
+  email            String?     @unique
   mobileNumber     String      @unique @map("mobile_number")
   name             String
   passwordHash     String      @map("password_hash")
